@@ -1,0 +1,28 @@
+DICA — COMO PUBLICAR O TRSHEET ONLINE VIA GITHUB PAGES
+======================================================
+
+Como a aplicação TRSheet é 100% client-side (HTML, CSS e JavaScript puro, sem etapa de build ou servidor backend), você pode publicá-la gratuitamente direto pelo GitHub Pages:
+
+1. Acesse o repositório no GitHub:
+   https://github.com/renatowang/tr-planilhador
+
+2. Clique em "Settings" (Configurações) no menu superior do repositório.
+
+3. No menu lateral esquerdo, clique em "Pages".
+
+4. Em "Build and deployment":
+   - Source: selecione "Deploy from a branch"
+   - Branch: selecione "main" e a pasta "/ (root)"
+   - Clique em "Save"
+
+5. Aguarde cerca de 1 a 2 minutos e a aplicação ficará disponível online em:
+   https://renatowang.github.io/tr-planilhador/
+
+------------------------------------------------------
+Observação (Configuração Git local):
+O repositório local foi configurado com:
+  user.name  = Renato Wang
+  user.email = renatowang@users.noreply.github.com
+
+Caso queira alterar o e-mail usado nos próximos commits locais:
+  git config user.email "seu-email@exemplo.com"
