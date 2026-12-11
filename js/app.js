@@ -1,0 +1,1598 @@
+// TRSheet Main Application Controller
+// Reactive state, inline editable spreadsheets, Undo/Redo, localStorage persistence, Split Audit View & Exports
+
+(function () {
+  'use strict';
+
+  const STORAGE_PROJECTS_KEY = 'trsheet_projects_v1';
+  const STORAGE_ACTIVE_KEY = 'trsheet_active_id_v1';
+  const STORAGE_AI_KEY = 'trsheet_ai_config_v1';
+  const STORAGE_THEME_KEY = 'trsheet_theme_v1';
+
+  const CATEGORIES = [
+    'Hardware & TI',
+    'Redes & Conectividade',
+    'Energia & Climatização',
+    'Segurança & SOC',
+    'Software & Licenças',
+    'Mobiliário',
+    'Serviços & Manutenção',
+    'Materiais & Suprimentos',
+    'Outros'
+  ];
+
+  const CRITICALITIES = ['Obrigatório', 'Mínimo', 'Restrição', 'Desejável'];
+  const COMPLIANCES = ['Pendente', 'Atende', 'Parcial', 'Não Atende', 'Dúvida'];
+
+  const state = {
+    projects: [],
+    activeId: null,
+    activeTab: 'specs',
+    undoStack: [],
+    redoStack: [],
+    filters: {
+      specsSearch: '',
+      specsItem: '',
+      specsSection: '',
+      specsCrit: '',
+      specsComp: '',
+      itemsSearch: '',
+      itemsLote: '',
+      itemsCat: ''
+    },
+    sort: {
+      specsKey: null,
+      specsDir: 1
+    },
+    aiConfig: loadAiConfig(),
+    selectedDocText: ''
+  };
+
+  // ==================== INITIALIZATION ====================
+
+  function init() {
+    applySavedTheme();
+    loadProjectsFromStorage();
+    renderSamples();
+    bindEvents();
+    updateAiUi();
+
+    if (state.activeId && getActiveProject()) {
+      openWorkspace();
+    } else {
+      showLanding();
+    }
+    updateSavedCount();
+  }
+
+  function getActiveProject() {
+    return state.projects.find(p => p.id === state.activeId) || null;
+  }
+
+  function loadProjectsFromStorage() {
+    try {
+      const raw = localStorage.getItem(STORAGE_PROJECTS_KEY);
+      state.projects = raw ? JSON.parse(raw) : [];
+      state.activeId = localStorage.getItem(STORAGE_ACTIVE_KEY) || null;
+      if (state.activeId && !state.projects.some(p => p.id === state.activeId)) {
+        state.activeId = null;
+      }
+    } catch (_) {
+      state.projects = [];
+      state.activeId = null;
+    }
+  }
+
+  function persistProjects() {
+    try {
+      // Keep up to 15 most recent projects to stay well within localStorage quota
+      const toSave = state.projects.slice(0, 15);
+      localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(toSave));
+      if (state.activeId) {
+        localStorage.setItem(STORAGE_ACTIVE_KEY, state.activeId);
+      } else {
+        localStorage.removeItem(STORAGE_ACTIVE_KEY);
+      }
+    } catch (e) {
+      console.warn('Falha ao salvar no localStorage:', e);
+    }
+    updateSavedCount();
+  }
+
+  function loadAiConfig() {
+    try {
+      const raw = localStorage.getItem(STORAGE_AI_KEY);
+      return raw ? JSON.parse(raw) : { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: '' };
+    } catch (_) {
+      return { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: '' };
+    }
+  }
+
+  function saveAiConfig(cfg) {
+    state.aiConfig = cfg;
+    localStorage.setItem(STORAGE_AI_KEY, JSON.stringify(cfg));
+    updateAiUi();
+  }
+
+  function updateAiUi() {
+    const hasKey = Boolean(state.aiConfig && state.aiConfig.apiKey);
+    const wrap = document.getElementById('aiToggleWrap');
+    const lbl = document.getElementById('aiProviderLabel');
+    if (wrap) wrap.hidden = !hasKey;
+    if (lbl) lbl.textContent = state.aiConfig.provider === 'openai' ? 'OpenAI' : 'Gemini';
+
+    document.getElementById('aiProvider').value = state.aiConfig.provider || 'gemini';
+    document.getElementById('aiModel').value = state.aiConfig.model || 'gemini-2.5-flash';
+    document.getElementById('aiApiKey').value = state.aiConfig.apiKey || '';
+  }
+
+  // ==================== UNDO / REDO ====================
+
+  function pushUndoSnapshot() {
+    const proj = getActiveProject();
+    if (!proj) return;
+    state.undoStack.push(JSON.stringify(proj));
+    if (state.undoStack.length > 40) state.undoStack.shift();
+    state.redoStack = [];
+    updateUndoButtons();
+  }
+
+  function undo() {
+    if (!state.undoStack.length) return;
+    const proj = getActiveProject();
+    if (!proj) return;
+    state.redoStack.push(JSON.stringify(proj));
+    const restored = JSON.parse(state.undoStack.pop());
+    replaceActiveProject(restored);
+    toast('Alteração desfeita', 'info');
+  }
+
+  function redo() {
+    if (!state.redoStack.length) return;
+    const proj = getActiveProject();
+    if (!proj) return;
+    state.undoStack.push(JSON.stringify(proj));
+    const restored = JSON.parse(state.redoStack.pop());
+    replaceActiveProject(restored);
+    toast('Alteração refeita', 'info');
+  }
+
+  function replaceActiveProject(newProj) {
+    const idx = state.projects.findIndex(p => p.id === state.activeId);
+    if (idx !== -1) {
+      state.projects[idx] = newProj;
+      persistProjects();
+      renderWorkspace();
+      updateUndoButtons();
+    }
+  }
+
+  function updateUndoButtons() {
+    const btnUndo = document.getElementById('btnUndo');
+    const btnRedo = document.getElementById('btnRedo');
+    btnUndo.disabled = state.undoStack.length === 0;
+    btnRedo.disabled = state.redoStack.length === 0;
+  }
+
+  // ==================== IMPORT PIPELINE ====================
+
+  async function handleFileImport(file) {
+    if (!file) return;
+    showLoading(`Lendo arquivo "${file.name}"...`);
+    try {
+      const imported = await window.TRImporters.importFile(file);
+      if (imported.type === 'project') {
+        addAndOpenProject(imported.project);
+        toast(`Projeto "${imported.project.metadata?.titulo || file.name}" restaurado!`, 'success');
+        return;
+      }
+
+      if (imported.warnings && imported.warnings.length) {
+        toast(imported.warnings[0], 'error');
+      }
+
+      await processRawText(imported.text, {
+        fileName: imported.fileName,
+        format: imported.format
+      });
+    } catch (err) {
+      console.error(err);
+      toast(err.message || 'Erro ao importar arquivo.', 'error');
+    } finally {
+      hideLoading();
+    }
+  }
+
+  async function processRawText(text, options = {}) {
+    const trimmed = (text || '').trim();
+    if (trimmed.length < 10) {
+      toast('O texto do Termo de Referência está vazio ou muito curto.', 'error');
+      return;
+    }
+
+    const useAi =
+      Boolean(state.aiConfig?.apiKey) &&
+      Boolean(document.getElementById('useAiCheckbox')?.checked);
+
+    showLoading(useAi ? 'Extraindo especificações com IA...' : 'Planilhando Termo de Referência...');
+    try {
+      let project;
+      if (useAi) {
+        project = await window.TRParser.parseWithAI(trimmed, { ...options, aiConfig: state.aiConfig });
+      } else {
+        project = window.TRParser.parse(trimmed, options);
+      }
+
+      if (options.customTitle) {
+        project.metadata.titulo = options.customTitle;
+        project.sourceName = options.customTitle;
+      }
+
+      addAndOpenProject(project);
+      closeModal('importModal');
+      const secTotal = (project.sections || []).length;
+      const secInc = (project.sections || []).filter(s => s.included).length;
+      const scopeMsg =
+        secTotal > 1
+          ? ` (${secInc} de ${secTotal} seções do edital extraídas: somente TR e anexos do TR)`
+          : '';
+      toast(
+        `Planilhado: ${project.items.length} itens e ${project.specs.length} especificações técnicas!${scopeMsg}`,
+        'success'
+      );
+    } catch (err) {
+      console.error(err);
+      toast(err.message || 'Erro ao extrair especificações.', 'error');
+    } finally {
+      hideLoading();
+    }
+  }
+
+  function addAndOpenProject(project) {
+    // Remove duplicate ID if re-importing same project
+    state.projects = state.projects.filter(p => p.id !== project.id);
+    state.projects.unshift(project);
+    state.activeId = project.id;
+    state.undoStack = [];
+    state.redoStack = [];
+    resetFilters();
+    persistProjects();
+    openWorkspace();
+  }
+
+  function loadSampleById(sampleId) {
+    const sample = (window.TR_SAMPLES || []).find(s => s.id === sampleId);
+    if (!sample) return;
+    processRawText(sample.content, {
+      fileName: sample.title,
+      format: 'Modelo TR'
+    });
+  }
+
+  // ==================== VIEW SWITCHING ====================
+
+  function showLanding() {
+    document.getElementById('landingView').hidden = false;
+    document.getElementById('workspaceView').hidden = true;
+    document.getElementById('activeDocPill').hidden = true;
+    document.getElementById('btnNewImport').hidden = true;
+    document.getElementById('exportGroup').hidden = true;
+    document.getElementById('btnUndo').hidden = true;
+    document.getElementById('btnRedo').hidden = true;
+  }
+
+  function openWorkspace() {
+    document.getElementById('landingView').hidden = true;
+    document.getElementById('workspaceView').hidden = false;
+    document.getElementById('activeDocPill').hidden = false;
+    document.getElementById('btnNewImport').hidden = false;
+    document.getElementById('exportGroup').hidden = false;
+    document.getElementById('btnUndo').hidden = false;
+    document.getElementById('btnRedo').hidden = false;
+    updateUndoButtons();
+    renderWorkspace();
+  }
+
+  function setActiveTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll('.ws-tab').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.tab === tabName);
+    });
+    const panels = {
+      specs: 'tabSpecs',
+      items: 'tabItems',
+      sections: 'tabSections',
+      split: 'tabSplit',
+      summary: 'tabSummary'
+    };
+    Object.entries(panels).forEach(([key, id]) => {
+      const el = document.getElementById(id);
+      if (el) el.hidden = key !== tabName;
+    });
+
+    if (tabName === 'sections') renderSectionsView();
+    if (tabName === 'split') renderSplitView();
+    if (tabName === 'summary') renderSummaryView();
+  }
+
+  // ==================== RENDERING ====================
+
+  function renderSamples() {
+    const html = (window.TR_SAMPLES || [])
+      .map(
+        s => `
+      <button class="sample-card" data-sample-id="${esc(s.id)}">
+        <span class="sample-tag">${esc(s.tag)}</span>
+        <div class="sample-title">${esc(s.title)}</div>
+        <div class="sample-sub">${esc(s.subtitle)}</div>
+      </button>`
+      )
+      .join('');
+
+    document.getElementById('samplesList').innerHTML = html;
+    document.getElementById('modalSamplesList').innerHTML = html;
+  }
+
+  function renderWorkspace() {
+    const project = getActiveProject();
+    if (!project) {
+      showLanding();
+      return;
+    }
+
+    // Header pill
+    document.getElementById('docFormatBadge').textContent = project.sourceFormat || 'TR';
+    document.getElementById('docTitleText').textContent = project.metadata?.titulo || project.sourceName;
+
+    // Metadata inputs
+    document.querySelectorAll('[data-meta]').forEach(el => {
+      const key = el.dataset.meta;
+      el.value = project.metadata?.[key] || '';
+    });
+
+    // KPIs, Edital Scope Banner & Tab Badges
+    renderKpis(project);
+    renderScopeBanner(project);
+    populateFilterDropdowns(project);
+    renderSpecsTable(project);
+    renderItemsTable(project);
+
+    if (state.activeTab === 'sections') renderSectionsView();
+    if (state.activeTab === 'split') renderSplitView();
+    if (state.activeTab === 'summary') renderSummaryView();
+  }
+
+  function renderKpis(project) {
+    const items = project.items || [];
+    const specs = project.specs || [];
+
+    const lotesSet = new Set(items.map(i => i.lote || '1'));
+    const totalValor = items.reduce((s, i) => s + (Number(i.valorTotal) || 0), 0);
+    const totalQty = items.reduce((s, i) => s + (Number(i.quantidade) || 0), 0);
+    const mandatoryCount = specs.filter(s => s.criticidade === 'Obrigatório' || s.criticidade === 'Mínimo').length;
+
+    const normsSet = new Set();
+    specs.forEach(sp => (sp.normas || []).forEach(n => normsSet.add(n)));
+    items.forEach(it => (it.normas || []).forEach(n => normsSet.add(n)));
+    const normsArr = Array.from(normsSet);
+
+    const attended = specs.filter(s => s.conformidade === 'Atende').length;
+    const pct = specs.length ? Math.round((attended / specs.length) * 100) : 0;
+
+    document.getElementById('kpiItems').textContent = items.length;
+    document.getElementById('kpiLotes').textContent = `${lotesSet.size} ${lotesSet.size === 1 ? 'lote' : 'lotes'}`;
+
+    document.getElementById('kpiSpecs').textContent = specs.length;
+    document.getElementById('kpiMandatory').textContent = `${mandatoryCount} obrigatórias / mínimas`;
+
+    document.getElementById('kpiTotalValue').textContent = formatBrl(totalValor);
+    document.getElementById('kpiTotalQty').textContent = `${totalQty.toLocaleString('pt-BR')} unidades totais`;
+
+    document.getElementById('kpiNorms').textContent = normsArr.length;
+    document.getElementById('kpiNormsPreview').textContent = normsArr.length
+      ? normsArr.slice(0, 4).join(', ')
+      : 'Nenhuma norma detectada';
+
+    document.getElementById('kpiCompliancePct').textContent = `${pct}%`;
+    document.getElementById('kpiComplianceText').textContent = `${attended}/${specs.length} atendem`;
+    document.getElementById('kpiComplianceBar').style.width = `${pct}%`;
+
+    document.getElementById('badgeSpecsCount').textContent = specs.length;
+    document.getElementById('badgeItemsCount').textContent = items.length;
+    const secs = project.sections || [];
+    const incSecs = secs.filter(s => s.included).length;
+    document.getElementById('badgeSectionsCount').textContent = secs.length > 1 ? `${incSecs}/${secs.length}` : secs.length || 1;
+  }
+
+  function renderScopeBanner(project) {
+    const banner = document.getElementById('scopeBanner');
+    const textEl = document.getElementById('scopeBannerText');
+    const sections = project.sections || [];
+
+    if (sections.length <= 1) {
+      banner.hidden = true;
+      return;
+    }
+
+    const included = sections.filter(s => s.included);
+    const excluded = sections.filter(s => !s.included);
+    const incNames = included.map(s => s.shortLabel).join(' + ') || 'Nenhuma';
+    const excNames = Array.from(new Set(excluded.map(s => s.shortLabel))).join(', ');
+
+    textEl.innerHTML =
+      `<strong>Edital segmentado (${sections.length} seções):</strong> extraindo especificações técnicas somente de ` +
+      `<strong>${included.length} ${included.length === 1 ? 'seção' : 'seções'}</strong> (${esc(incNames)}).` +
+      (excluded.length
+        ? ` <span style="color:var(--text-secondary)">Ignoradas (${excluded.length}): ${esc(excNames)}.</span>`
+        : '');
+    banner.hidden = false;
+  }
+
+  function renderSectionsView() {
+    const project = getActiveProject();
+    if (!project) return;
+    const sections = project.sections || [];
+    const listEl = document.getElementById('sectionsList');
+
+    if (!sections.length) {
+      listEl.innerHTML = `<div class="card"><p class="card-desc">Nenhuma seção segmentada disponível para este projeto.</p></div>`;
+      return;
+    }
+
+    const typeEntries = Object.entries(window.TRParser.SECTION_META);
+
+    listEl.innerHTML = sections
+      .map(sec => {
+        const stateCls = sec.included ? 'included' : 'excluded';
+        const statsText = sec.included
+          ? `${sec.extractedItems || 0} ${sec.extractedItems === 1 ? 'item' : 'itens'} • ${sec.extractedSpecs || 0} especificações extraídas`
+          : 'Ignorada na extração técnica';
+        return `<div class="section-card ${stateCls}" data-section-id="${esc(sec.id)}">
+          <div class="section-card-main">
+            <div class="section-card-top">
+              <span class="section-type-badge ${esc(sec.badgeClass || 'sec-outros')}">${esc(sec.typeLabel)}</span>
+              <span class="section-card-title">${esc(sec.title)}</span>
+            </div>
+            <div class="section-card-meta">
+              Linhas ${sec.startLine}–${sec.endLine} (${sec.lineCount} linhas) • <strong>${statsText}</strong>
+            </div>
+            <div class="section-card-preview">${esc(sec.preview || '—')}</div>
+          </div>
+          <div class="section-card-controls">
+            <label class="section-toggle-label ${sec.included ? 'active' : ''}">
+              <input type="checkbox" data-toggle-section="${esc(sec.id)}" ${sec.included ? 'checked' : ''} />
+              <span>${sec.included ? 'Extraída na planilha' : 'Ignorada'}</span>
+            </label>
+            <div style="display:flex;gap:6px;align-items:center">
+              <select class="select-xs" data-reclassify-section="${esc(sec.id)}" title="Alterar classificação da seção">
+                ${typeEntries.map(([k, m]) => `<option value="${k}" ${sec.type === k ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}
+              </select>
+              <button class="btn btn-ghost btn-xs" data-goto-section-line="${sec.startLine}" title="Ver no documento">Ver ↗</button>
+            </div>
+          </div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  function reprocessWithSections(updatedSections) {
+    const p = getActiveProject();
+    if (!p) return;
+    pushUndoSnapshot();
+    const reparsed = window.TRParser.parse(p.rawText || '', {
+      fileName: p.sourceName,
+      format: p.sourceFormat,
+      customSections: updatedSections
+    });
+    p.sections = reparsed.sections;
+    p.items = reparsed.items;
+    p.specs = reparsed.specs;
+    p.lineHighlights = reparsed.lineHighlights;
+    p.metadata = { ...p.metadata, objeto: reparsed.metadata.objeto, prazoGlobal: reparsed.metadata.prazoGlobal };
+    p.updatedAt = new Date().toISOString();
+    persistProjects();
+    renderWorkspace();
+    const incCount = p.sections.filter(s => s.included).length;
+    toast(`Reprocessado: ${p.items.length} itens e ${p.specs.length} especificações (${incCount} seções ativas).`, 'success');
+  }
+
+  function populateFilterDropdowns(project) {
+    // Specs Item Filter
+    const itemRefs = Array.from(new Set(project.specs.map(s => s.itemRef)));
+    const filterSpecItem = document.getElementById('filterSpecItem');
+    filterSpecItem.innerHTML =
+      `<option value="">Todos os itens (${itemRefs.length})</option>` +
+      itemRefs.map(ref => `<option value="${esc(ref)}" ${state.filters.specsItem === ref ? 'selected' : ''}>${esc(ref)}</option>`).join('');
+
+    // Specs Section Origin Filter
+    const secTitles = Array.from(new Set(project.specs.map(s => s.sectionTitle || 'Termo de Referência')));
+    const filterSpecSection = document.getElementById('filterSpecSection');
+    if (secTitles.length > 1) {
+      filterSpecSection.hidden = false;
+      filterSpecSection.innerHTML =
+        `<option value="">Todas seções (${secTitles.length})</option>` +
+        secTitles.map(st => `<option value="${esc(st)}" ${state.filters.specsSection === st ? 'selected' : ''}>${esc(st)}</option>`).join('');
+    } else {
+      filterSpecSection.hidden = true;
+      state.filters.specsSection = '';
+    }
+
+    // Items Lote Filter
+    const lotes = Array.from(new Set(project.items.map(i => i.lote || '1')));
+    const filterItemLote = document.getElementById('filterItemLote');
+    filterItemLote.innerHTML =
+      `<option value="">Todos os lotes</option>` +
+      lotes.map(l => `<option value="${esc(l)}" ${state.filters.itemsLote === l ? 'selected' : ''}>Lote ${esc(l)}</option>`).join('');
+
+    // Items Category Filter
+    const cats = Array.from(new Set(project.items.map(i => i.categoria || 'Outros')));
+    const filterItemCat = document.getElementById('filterItemCat');
+    filterItemCat.innerHTML =
+      `<option value="">Todas categorias</option>` +
+      cats.map(c => `<option value="${esc(c)}" ${state.filters.itemsCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('');
+
+    // Split Target Item Select
+    const splitTarget = document.getElementById('splitTargetItem');
+    splitTarget.innerHTML =
+      project.items.map(it => `<option value="${esc(it.id)}">Item ${esc(it.item)} — ${esc(truncate(it.descricao, 28))}</option>`).join('') +
+      `<option value="">Geral (TR)</option>`;
+  }
+
+  function getFilteredSpecs(project) {
+    const q = state.filters.specsSearch.trim().toLowerCase();
+    let list = (project.specs || []).filter(sp => {
+      if (state.filters.specsItem && sp.itemRef !== state.filters.specsItem) return false;
+      if (state.filters.specsSection && (sp.sectionTitle || 'Termo de Referência') !== state.filters.specsSection) return false;
+      if (state.filters.specsCrit && sp.criticidade !== state.filters.specsCrit) return false;
+      if (state.filters.specsComp && sp.conformidade !== state.filters.specsComp) return false;
+      if (q) {
+        const hay = `${sp.itemRef} ${sp.sectionTitle || ''} ${sp.itemDescricao} ${sp.parametro} ${sp.especificacao} ${sp.metrica} ${(sp.normas || []).join(' ')} ${sp.observacao}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (state.sort.specsKey) {
+      const k = state.sort.specsKey;
+      const dir = state.sort.specsDir;
+      list = [...list].sort((a, b) => String(a[k] || '').localeCompare(String(b[k] || ''), 'pt-BR', { numeric: true }) * dir);
+    }
+    return list;
+  }
+
+  function renderSpecsTable(project) {
+    const tbody = document.getElementById('specsTableBody');
+    const filtered = getFilteredSpecs(project);
+
+    const hasFilters = Boolean(
+      state.filters.specsSearch || state.filters.specsItem || state.filters.specsSection || state.filters.specsCrit || state.filters.specsComp
+    );
+    document.getElementById('btnClearSpecFilters').hidden = !hasFilters;
+    const multiSectionSpecs = new Set((project.specs || []).map(s => s.sectionTitle || 'Termo de Referência')).size > 1;
+
+    if (!filtered.length) {
+      tbody.innerHTML = `<tr><td colspan="10" class="empty-table-cell">Nenhuma especificação encontrada com os filtros atuais.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = filtered
+      .map((sp, idx) => {
+        const critClass = critCssClass(sp.criticidade);
+        const compClass = compCssClass(sp.conformidade);
+        const normsHtml = (sp.normas || []).length
+          ? `<div class="tag-list">${sp.normas.map(n => `<span class="tag-norm">${esc(n)}</span>`).join('')}</div>`
+          : `<span style="color:var(--text-muted);font-size:11.5px">—</span>`;
+        const metricsHtml = sp.metrica
+          ? `<div class="tag-list">${sp.metrica.split(';').map(m => `<span class="tag-metric">${esc(m.trim())}</span>`).join('')}</div>`
+          : `<span style="color:var(--text-muted);font-size:11.5px">—</span>`;
+
+        return `<tr data-spec-id="${esc(sp.id)}">
+          <td class="col-num">${idx + 1}</td>
+          <td>
+            <span class="item-ref-badge" data-jump-item="${esc(sp.itemRef)}" title="${esc(sp.itemDescricao)}">${esc(sp.itemRef)}</span>
+            ${multiSectionSpecs ? `<span class="section-origin-tag">${esc(sp.sectionTitle || 'TR')}</span>` : ''}
+          </td>
+          <td>
+            <input class="cell-input" data-spec-field="parametro" value="${esc(sp.parametro)}" />
+          </td>
+          <td>
+            <textarea class="cell-textarea" data-spec-field="especificacao" rows="2">${esc(sp.especificacao)}</textarea>
+          </td>
+          <td>
+            <select class="pill-select ${critClass}" data-spec-field="criticidade">
+              ${CRITICALITIES.map(c => `<option value="${c}" ${sp.criticidade === c ? 'selected' : ''}>${c}</option>`).join('')}
+            </select>
+          </td>
+          <td>${metricsHtml}</td>
+          <td>${normsHtml}</td>
+          <td>
+            <select class="pill-select ${compClass}" data-spec-field="conformidade">
+              ${COMPLIANCES.map(c => `<option value="${c}" ${sp.conformidade === c ? 'selected' : ''}>${c}</option>`).join('')}
+            </select>
+          </td>
+          <td>
+            <input class="cell-input" data-spec-field="observacao" value="${esc(sp.observacao)}" placeholder="Marca / evidência..." />
+          </td>
+          <td class="col-act">
+            ${sp.sourceLine ? `<button class="icon-btn" data-goto-line="${sp.sourceLine}" title="Ver linha ${sp.sourceLine} no TR">↗</button>` : ''}
+            <button class="icon-btn danger" data-delete-spec="${esc(sp.id)}" title="Remover especificação">✕</button>
+          </td>
+        </tr>`;
+      })
+      .join('');
+  }
+
+  function renderItemsTable(project) {
+    const tbody = document.getElementById('itemsTableBody');
+    const tfoot = document.getElementById('itemsTableFoot');
+    const q = state.filters.itemsSearch.trim().toLowerCase();
+
+    const filtered = (project.items || []).filter(it => {
+      if (state.filters.itemsLote && String(it.lote) !== state.filters.itemsLote) return false;
+      if (state.filters.itemsCat && it.categoria !== state.filters.itemsCat) return false;
+      if (q) {
+        const hay = `${it.lote} ${it.item} ${it.catmat} ${it.descricao} ${it.categoria} ${it.garantia} ${(it.normas || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.length) {
+      tbody.innerHTML = `<tr><td colspan="14" class="empty-table-cell">Nenhum item encontrado.</td></tr>`;
+      tfoot.innerHTML = '';
+      return;
+    }
+
+    tbody.innerHTML = filtered
+      .map(it => {
+        const specCount = project.specs.filter(s => s.itemId === it.id || s.itemRef === `Item ${it.item}`).length;
+        const statusClass = compCssClass(it.status);
+
+        return `<tr data-item-id="${esc(it.id)}">
+          <td><input class="cell-input cell-num" data-item-field="lote" value="${esc(it.lote)}" /></td>
+          <td><input class="cell-input cell-num" data-item-field="item" value="${esc(it.item)}" /></td>
+          <td><input class="cell-input mono" data-item-field="catmat" value="${esc(it.catmat)}" placeholder="—" /></td>
+          <td><textarea class="cell-textarea" data-item-field="descricao" rows="2">${esc(it.descricao)}</textarea></td>
+          <td>
+            <select class="cell-select" data-item-field="categoria">
+              ${CATEGORIES.map(c => `<option value="${c}" ${it.categoria === c ? 'selected' : ''}>${c}</option>`).join('')}
+            </select>
+          </td>
+          <td><input class="cell-input" data-item-field="unidade" value="${esc(it.unidade)}" /></td>
+          <td><input class="cell-input cell-num" type="number" min="0" step="any" data-item-field="quantidade" value="${it.quantidade}" /></td>
+          <td><input class="cell-input cell-num" type="number" min="0" step="0.01" data-item-field="valorUnitario" value="${it.valorUnitario}" /></td>
+          <td class="cell-num mono" style="padding-top:10px;font-weight:600">${formatBrl(it.valorTotal)}</td>
+          <td><input class="cell-input" data-item-field="garantia" value="${esc(it.garantia)}" placeholder="—" /></td>
+          <td><input class="cell-input" data-item-field="prazo" value="${esc(it.prazo)}" placeholder="—" /></td>
+          <td class="col-specs-link">
+            <button class="specs-count-btn" data-filter-by-item="Item ${esc(it.item)}" title="Filtrar especificações deste item">
+              ${specCount} req.
+            </button>
+          </td>
+          <td>
+            <select class="pill-select ${statusClass}" data-item-field="status">
+              ${COMPLIANCES.map(c => `<option value="${c}" ${it.status === c ? 'selected' : ''}>${c}</option>`).join('')}
+            </select>
+          </td>
+          <td class="col-act">
+            <button class="icon-btn" data-dup-item="${esc(it.id)}" title="Duplicar item">⧉</button>
+            <button class="icon-btn danger" data-delete-item="${esc(it.id)}" title="Remover item">✕</button>
+          </td>
+        </tr>`;
+      })
+      .join('');
+
+    const sumQty = filtered.reduce((acc, i) => acc + (Number(i.quantidade) || 0), 0);
+    const sumVal = filtered.reduce((acc, i) => acc + (Number(i.valorTotal) || 0), 0);
+
+    tfoot.innerHTML = `<tr>
+      <td colspan="6">TOTAIS (${filtered.length} ${filtered.length === 1 ? 'item' : 'itens'})</td>
+      <td class="cell-num mono">${sumQty.toLocaleString('pt-BR')}</td>
+      <td></td>
+      <td class="cell-num mono">${formatBrl(sumVal)}</td>
+      <td colspan="5"></td>
+    </tr>`;
+  }
+
+  function renderSplitView() {
+    const project = getActiveProject();
+    if (!project) return;
+
+    const viewer = document.getElementById('docViewer');
+    const lines = (project.rawText || '').split('\n');
+    const highlights = project.lineHighlights || {};
+    const sectionsByStart = new Map();
+    (project.sections || []).forEach(sec => sectionsByStart.set(sec.startLine, sec));
+
+    viewer.innerHTML = lines
+      .map((line, i) => {
+        const ln = i + 1;
+        const hl = highlights[ln];
+        const cls = hl ? ` hl-${hl.type}` : '';
+        const sec = sectionsByStart.get(ln);
+        const dividerHtml =
+          sec && (project.sections || []).length > 1
+            ? `<div class="doc-section-divider ${sec.included ? 'included' : 'excluded'}">
+                <span>${esc(sec.typeLabel)} — ${esc(sec.title)}</span>
+                <span>${sec.included ? '✓ EXTRAÍDA' : 'IGNORADA'}</span>
+              </div>`
+            : '';
+        return `${dividerHtml}<div class="doc-line${cls}" id="docLine_${ln}" data-line="${ln}">
+          <span class="doc-line-num">${ln}</span>
+          <span class="doc-line-text">${esc(line) || ' '}</span>
+        </div>`;
+      })
+      .join('');
+
+    const listEl = document.getElementById('splitSpecsList');
+    document.getElementById('splitSpecCount').textContent = project.specs.length;
+
+    listEl.innerHTML = project.specs
+      .map(
+        sp => `<div class="split-spec-card" data-split-line="${sp.sourceLine || ''}">
+          <div class="split-spec-top">
+            <span class="split-spec-param">${esc(sp.itemRef)} • ${esc(sp.parametro)}</span>
+            <span class="pill-select ${critCssClass(sp.criticidade)}" style="width:auto;padding:2px 7px;font-size:10.5px">${esc(sp.criticidade)}</span>
+          </div>
+          <div class="split-spec-body">${esc(sp.especificacao)}</div>
+        </div>`
+      )
+      .join('');
+  }
+
+  function renderSummaryView() {
+    const project = getActiveProject();
+    if (!project) return;
+
+    const specs = project.specs || [];
+    const items = project.items || [];
+
+    // 1. Criticality bar chart
+    renderBarChart(
+      'chartCriticality',
+      CRITICALITIES.map(c => ({
+        label: c,
+        count: specs.filter(s => s.criticidade === c).length,
+        color:
+          c === 'Obrigatório'
+            ? 'var(--danger)'
+            : c === 'Mínimo'
+              ? 'var(--info)'
+              : c === 'Restrição'
+                ? 'var(--purple)'
+                : 'var(--text-muted)'
+      })),
+      specs.length
+    );
+
+    // 2. Compliance bar chart
+    renderBarChart(
+      'chartCompliance',
+      COMPLIANCES.map(c => ({
+        label: c,
+        count: specs.filter(s => s.conformidade === c).length,
+        color:
+          c === 'Atende'
+            ? 'var(--success)'
+            : c === 'Parcial'
+              ? 'var(--warning)'
+              : c === 'Não Atende'
+                ? 'var(--danger)'
+                : c === 'Dúvida'
+                  ? 'var(--purple)'
+                  : 'var(--text-muted)'
+      })),
+      specs.length
+    );
+
+    // 3. Categories bar chart
+    const catCounts = new Map();
+    items.forEach(it => {
+      const k = it.categoria || 'Outros';
+      catCounts.set(k, (catCounts.get(k) || 0) + 1);
+    });
+    renderBarChart(
+      'chartCategories',
+      Array.from(catCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([label, count]) => ({ label, count, color: 'var(--brand)' })),
+      items.length
+    );
+
+    // 4. Norms Matrix
+    const normMap = new Map();
+    specs.forEach(sp => {
+      (sp.normas || []).forEach(n => {
+        if (!normMap.has(n)) normMap.set(n, { count: 0, items: new Set() });
+        const e = normMap.get(n);
+        e.count++;
+        e.items.add(sp.itemRef);
+      });
+    });
+
+    const container = document.getElementById('normsMatrixContainer');
+    const entries = Array.from(normMap.entries()).sort((a, b) => b[1].count - a[1].count);
+
+    if (!entries.length) {
+      container.innerHTML = `<p class="card-desc">Nenhuma norma técnica (ABNT, ISO, ANATEL, INMETRO, NR, etc.) foi detectada neste documento.</p>`;
+      return;
+    }
+
+    container.innerHTML = `<div class="norms-grid">${entries
+      .map(
+        ([norm, info]) => `
+        <div class="norm-card" data-filter-norm="${esc(norm)}">
+          <div class="norm-card-head">
+            <span class="norm-card-name">${esc(norm)}</span>
+            <span class="badge-muted">${info.count}x</span>
+          </div>
+          <div class="norm-card-items">Exigida em: ${esc(Array.from(info.items).join(', '))}</div>
+        </div>`
+      )
+      .join('')}</div>`;
+  }
+
+  function renderBarChart(containerId, rows, total) {
+    const el = document.getElementById(containerId);
+    const max = total || 1;
+    el.innerHTML = rows
+      .map(r => {
+        const pct = Math.round((r.count / max) * 100);
+        return `<div class="bar-row">
+          <div class="bar-row-head">
+            <span>${esc(r.label)}</span>
+            <strong>${r.count} <span style="color:var(--text-muted);font-weight:400">(${pct}%)</span></strong>
+          </div>
+          <div class="bar-track">
+            <div class="bar-fill" style="width:${pct}%;background:${r.color}"></div>
+          </div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  function renderHistoryDrawer() {
+    const container = document.getElementById('historyList');
+    if (!state.projects.length) {
+      container.innerHTML = `<p class="card-desc">Nenhum Termo de Referência salvo ainda. Importe um arquivo ou teste um modelo pronto.</p>`;
+      return;
+    }
+
+    container.innerHTML = state.projects
+      .map(p => {
+        const isActive = p.id === state.activeId;
+        const date = p.updatedAt ? new Date(p.updatedAt).toLocaleString('pt-BR') : '';
+        return `<div class="history-item ${isActive ? 'active' : ''}">
+          <div class="history-item-head">
+            <div class="history-item-title" data-open-project="${esc(p.id)}">${esc(p.metadata?.titulo || p.sourceName)}</div>
+            <button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>
+          </div>
+          <div class="history-item-meta">
+            ${p.items.length} itens • ${p.specs.length} especificações • ${esc(p.sourceFormat || 'TR')}
+          </div>
+          <div class="history-item-meta">${date}</div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  function updateSavedCount() {
+    document.getElementById('savedCountChip').textContent = state.projects.length;
+  }
+
+  // ==================== EVENT BINDINGS ====================
+
+  function bindEvents() {
+    // Brand home button
+    document.getElementById('btnGoHome').addEventListener('click', () => {
+      showLanding();
+    });
+
+    // Landing import tabs
+    document.querySelectorAll('[data-import-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.importTab;
+        document.querySelectorAll('[data-import-tab]').forEach(b => b.classList.toggle('active', b === btn));
+        document.getElementById('importTabUpload').hidden = tab !== 'upload';
+        document.getElementById('importTabPaste').hidden = tab !== 'paste';
+      });
+    });
+
+    // Modal import tabs
+    document.querySelectorAll('[data-modal-import-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.modalImportTab;
+        document.querySelectorAll('[data-modal-import-tab]').forEach(b => b.classList.toggle('active', b === btn));
+        document.getElementById('modalTabUpload').hidden = tab !== 'upload';
+        document.getElementById('modalTabPaste').hidden = tab !== 'paste';
+        document.getElementById('modalTabSamples').hidden = tab !== 'samples';
+      });
+    });
+
+    // Drop zones (landing & modal)
+    setupDropZone('dropZone', 'fileInput');
+    setupDropZone('modalDropZone', 'modalFileInput');
+
+    // Paste buttons
+    document.getElementById('btnParsePasted').addEventListener('click', () => {
+      const text = document.getElementById('pasteTextarea').value;
+      const customTitle = document.getElementById('pasteTitleInput').value.trim();
+      processRawText(text, { format: 'Texto Colado', customTitle });
+    });
+
+    document.getElementById('btnModalParsePasted').addEventListener('click', () => {
+      const text = document.getElementById('modalPasteTextarea').value;
+      const customTitle = document.getElementById('modalPasteTitle').value.trim();
+      processRawText(text, { format: 'Texto Colado', customTitle });
+    });
+
+    // Sample clicks (delegated)
+    document.body.addEventListener('click', e => {
+      const sampleBtn = e.target.closest('[data-sample-id]');
+      if (sampleBtn) {
+        loadSampleById(sampleBtn.dataset.sampleId);
+        return;
+      }
+
+      const closeModalBtn = e.target.closest('[data-close-modal]');
+      if (closeModalBtn) {
+        closeModal(closeModalBtn.dataset.closeModal);
+        return;
+      }
+    });
+
+    // Topbar actions
+    document.getElementById('btnNewImport').addEventListener('click', () => {
+      document.getElementById('importModal').hidden = false;
+    });
+
+    document.getElementById('btnUndo').addEventListener('click', undo);
+    document.getElementById('btnRedo').addEventListener('click', redo);
+
+    document.getElementById('btnHistory').addEventListener('click', () => {
+      renderHistoryDrawer();
+      document.getElementById('historyDrawer').hidden = false;
+    });
+    document.getElementById('btnCloseHistory').addEventListener('click', () => {
+      document.getElementById('historyDrawer').hidden = true;
+    });
+    document.getElementById('historyDrawer').addEventListener('click', e => {
+      if (e.target.id === 'historyDrawer') document.getElementById('historyDrawer').hidden = true;
+      const openBtn = e.target.closest('[data-open-project]');
+      if (openBtn) {
+        state.activeId = openBtn.dataset.openProject;
+        state.undoStack = [];
+        state.redoStack = [];
+        persistProjects();
+        document.getElementById('historyDrawer').hidden = true;
+        openWorkspace();
+      }
+      const delBtn = e.target.closest('[data-remove-project]');
+      if (delBtn) {
+        const id = delBtn.dataset.removeProject;
+        state.projects = state.projects.filter(p => p.id !== id);
+        if (state.activeId === id) {
+          state.activeId = state.projects[0]?.id || null;
+        }
+        persistProjects();
+        renderHistoryDrawer();
+        if (state.activeId) renderWorkspace();
+        else showLanding();
+        toast('Projeto removido.', 'info');
+      }
+    });
+
+    // Export actions
+    document.getElementById('btnExportXlsx').addEventListener('click', () => {
+      const p = getActiveProject();
+      if (!p) return;
+      window.TRExporters.exportXlsx(p);
+      toast('Planilha Excel (.xlsx) com 5 abas gerada com sucesso!', 'success');
+    });
+
+    const btnExportMore = document.getElementById('btnExportMore');
+    const exportDropdown = document.getElementById('exportDropdown');
+    btnExportMore.addEventListener('click', e => {
+      e.stopPropagation();
+      exportDropdown.hidden = !exportDropdown.hidden;
+    });
+    document.addEventListener('click', () => {
+      exportDropdown.hidden = true;
+    });
+
+    exportDropdown.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-export]');
+      if (!btn) return;
+      const p = getActiveProject();
+      if (!p) return;
+      const mode = btn.dataset.export;
+
+      if (mode === 'csv-specs') {
+        window.TRExporters.exportCsv(p, 'specs');
+        toast('CSV de Especificações Técnicas baixado!', 'success');
+      } else if (mode === 'csv-items') {
+        window.TRExporters.exportCsv(p, 'items');
+        toast('CSV da Planilha de Itens baixado!', 'success');
+      } else if (mode === 'copy-specs') {
+        const n = await window.TRExporters.copyTsvToClipboard(p, 'specs');
+        toast(`${n} especificações copiadas! Cole direto no Excel ou Google Sheets.`, 'success');
+      } else if (mode === 'copy-items') {
+        const n = await window.TRExporters.copyTsvToClipboard(p, 'items');
+        toast(`${n} itens copiados! Cole direto no Excel ou Google Sheets.`, 'success');
+      } else if (mode === 'json') {
+        window.TRExporters.exportJson(p);
+        toast('Backup do projeto (.json) exportado!', 'success');
+      } else if (mode === 'print') {
+        window.print();
+      }
+      exportDropdown.hidden = true;
+    });
+
+    // AI Modal
+    document.getElementById('btnAiSettings').addEventListener('click', () => {
+      updateAiUi();
+      document.getElementById('aiModal').hidden = false;
+    });
+    document.getElementById('btnSaveAiConfig').addEventListener('click', () => {
+      saveAiConfig({
+        provider: document.getElementById('aiProvider').value,
+        model: document.getElementById('aiModel').value.trim(),
+        apiKey: document.getElementById('aiApiKey').value.trim()
+      });
+      closeModal('aiModal');
+      toast('Configuração de IA salva localmente.', 'success');
+    });
+    document.getElementById('btnClearAiConfig').addEventListener('click', () => {
+      saveAiConfig({ provider: 'gemini', model: 'gemini-2.5-flash', apiKey: '' });
+      closeModal('aiModal');
+      toast('Chave de IA removida.', 'info');
+    });
+
+    // Theme toggle
+    document.getElementById('btnThemeToggle').addEventListener('click', () => {
+      const current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', current);
+      localStorage.setItem(STORAGE_THEME_KEY, current);
+    });
+
+    // Workspace tabs
+    document.querySelectorAll('.ws-tab').forEach(btn => {
+      btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+    });
+
+    // Scope banner shortcut + Sections tab interactions
+    document.getElementById('btnManageSections').addEventListener('click', () => {
+      setActiveTab('sections');
+    });
+
+    document.getElementById('btnResetSectionsDefault').addEventListener('click', () => {
+      const p = getActiveProject();
+      if (!p || !p.sections) return;
+      const reset = p.sections.map(sec => {
+        const meta = window.TRParser.SECTION_META[sec.type] || window.TRParser.SECTION_META.outros_anexos;
+        return { ...sec, included: meta.extractByDefault };
+      });
+      reprocessWithSections(reset);
+    });
+
+    document.getElementById('sectionsList').addEventListener('change', e => {
+      const p = getActiveProject();
+      if (!p || !p.sections) return;
+
+      const toggleId = e.target.dataset.toggleSection;
+      if (toggleId) {
+        const updated = p.sections.map(s => (s.id === toggleId ? { ...s, included: e.target.checked } : s));
+        reprocessWithSections(updated);
+        return;
+      }
+
+      const reclassId = e.target.dataset.reclassifySection;
+      if (reclassId) {
+        const newType = e.target.value;
+        const meta = window.TRParser.SECTION_META[newType] || window.TRParser.SECTION_META.outros_anexos;
+        const updated = p.sections.map(s =>
+          s.id === reclassId
+            ? {
+                ...s,
+                type: newType,
+                typeLabel: meta.label,
+                shortLabel: meta.shortLabel,
+                badgeClass: meta.badgeClass,
+                included: meta.extractByDefault
+              }
+            : s
+        );
+        reprocessWithSections(updated);
+      }
+    });
+
+    document.getElementById('sectionsList').addEventListener('click', e => {
+      const gotoBtn = e.target.closest('[data-goto-section-line]');
+      if (gotoBtn) {
+        const lineNum = Number(gotoBtn.dataset.gotoSectionLine);
+        setActiveTab('split');
+        scrollToDocLine(lineNum);
+      }
+    });
+
+    // Metadata inline editing
+    document.getElementById('metaBar').addEventListener('change', e => {
+      const key = e.target.dataset.meta;
+      if (!key) return;
+      const p = getActiveProject();
+      if (!p) return;
+      pushUndoSnapshot();
+      p.metadata[key] = e.target.value;
+      p.updatedAt = new Date().toISOString();
+      persistProjects();
+    });
+
+    document.getElementById('btnToggleObjeto').addEventListener('click', () => {
+      const row = document.getElementById('metaObjetoRow');
+      row.hidden = !row.hidden;
+      document.getElementById('btnToggleObjeto').textContent = row.hidden ? 'Ver Objeto' : 'Ocultar Objeto';
+    });
+
+    // Specs filters & sorting
+    document.getElementById('specsSearch').addEventListener('input', e => {
+      state.filters.specsSearch = e.target.value;
+      renderSpecsTable(getActiveProject());
+    });
+    document.getElementById('filterSpecItem').addEventListener('change', e => {
+      state.filters.specsItem = e.target.value;
+      renderSpecsTable(getActiveProject());
+    });
+    document.getElementById('filterSpecSection').addEventListener('change', e => {
+      state.filters.specsSection = e.target.value;
+      renderSpecsTable(getActiveProject());
+    });
+    document.getElementById('filterSpecCrit').addEventListener('change', e => {
+      state.filters.specsCrit = e.target.value;
+      renderSpecsTable(getActiveProject());
+    });
+    document.getElementById('filterSpecComp').addEventListener('change', e => {
+      state.filters.specsComp = e.target.value;
+      renderSpecsTable(getActiveProject());
+    });
+    document.getElementById('btnClearSpecFilters').addEventListener('click', () => {
+      resetFilters();
+      renderWorkspace();
+    });
+
+    document.querySelectorAll('[data-sort-specs]').forEach(th => {
+      th.addEventListener('click', () => {
+        const key = th.dataset.sortSpecs;
+        if (state.sort.specsKey === key) state.sort.specsDir *= -1;
+        else {
+          state.sort.specsKey = key;
+          state.sort.specsDir = 1;
+        }
+        renderSpecsTable(getActiveProject());
+      });
+    });
+
+    // Bulk mark visible specs as "Atende"
+    document.getElementById('btnBulkAttend').addEventListener('click', () => {
+      const p = getActiveProject();
+      if (!p) return;
+      const visible = getFilteredSpecs(p);
+      if (!visible.length) return;
+      pushUndoSnapshot();
+      visible.forEach(sp => (sp.conformidade = 'Atende'));
+      p.updatedAt = new Date().toISOString();
+      persistProjects();
+      renderWorkspace();
+      toast(`${visible.length} especificações marcadas como "Atende".`, 'success');
+    });
+
+    // Add Spec
+    document.getElementById('btnAddSpec').addEventListener('click', () => {
+      const p = getActiveProject();
+      if (!p) return;
+      pushUndoSnapshot();
+      const targetItem =
+        p.items.find(it => `Item ${it.item}` === state.filters.specsItem) || p.items[0] || null;
+      p.specs.unshift({
+        id: window.TRParser.nextId('spec'),
+        itemId: targetItem ? targetItem.id : null,
+        itemRef: targetItem ? `Item ${targetItem.item}` : 'Geral (TR)',
+        itemDescricao: targetItem ? targetItem.descricao : 'Condições Gerais do TR',
+        lote: targetItem ? targetItem.lote : 'Geral',
+        parametro: 'Novo Parâmetro',
+        especificacao: 'Descreva a especificação técnica exigida...',
+        criticidade: 'Obrigatório',
+        metrica: '',
+        normas: [],
+        conformidade: 'Pendente',
+        observacao: '',
+        sourceLine: null
+      });
+      p.updatedAt = new Date().toISOString();
+      persistProjects();
+      renderWorkspace();
+      toast('Nova especificação adicionada.', 'info');
+    });
+
+    // Inline editing & actions on Specs table
+    const specsBody = document.getElementById('specsTableBody');
+    specsBody.addEventListener('change', e => {
+      const field = e.target.dataset.specField;
+      if (!field) return;
+      const tr = e.target.closest('tr[data-spec-id]');
+      if (!tr) return;
+      const p = getActiveProject();
+      const spec = p?.specs.find(s => s.id === tr.dataset.specId);
+      if (!spec) return;
+
+      pushUndoSnapshot();
+      spec[field] = e.target.value;
+      if (field === 'especificacao') {
+        spec.metrica = window.TRParser.extractMetrics(spec.especificacao).join(' ; ');
+        spec.normas = window.TRParser.extractNorms(spec.especificacao);
+      }
+      p.updatedAt = new Date().toISOString();
+      persistProjects();
+      renderKpis(p);
+      if (field === 'criticidade' || field === 'conformidade' || field === 'especificacao') {
+        renderSpecsTable(p);
+      }
+    });
+
+    specsBody.addEventListener('click', e => {
+      const delBtn = e.target.closest('[data-delete-spec]');
+      if (delBtn) {
+        const p = getActiveProject();
+        if (!p) return;
+        pushUndoSnapshot();
+        p.specs = p.specs.filter(s => s.id !== delBtn.dataset.deleteSpec);
+        p.updatedAt = new Date().toISOString();
+        persistProjects();
+        renderWorkspace();
+        return;
+      }
+
+      const gotoBtn = e.target.closest('[data-goto-line]');
+      if (gotoBtn) {
+        const lineNum = Number(gotoBtn.dataset.gotoLine);
+        setActiveTab('split');
+        scrollToDocLine(lineNum);
+        return;
+      }
+
+      const jumpBadge = e.target.closest('[data-jump-item]');
+      if (jumpBadge) {
+        state.filters.specsItem =
+          state.filters.specsItem === jumpBadge.dataset.jumpItem ? '' : jumpBadge.dataset.jumpItem;
+        renderWorkspace();
+      }
+    });
+
+    // Items filters
+    document.getElementById('itemsSearch').addEventListener('input', e => {
+      state.filters.itemsSearch = e.target.value;
+      renderItemsTable(getActiveProject());
+    });
+    document.getElementById('filterItemLote').addEventListener('change', e => {
+      state.filters.itemsLote = e.target.value;
+      renderItemsTable(getActiveProject());
+    });
+    document.getElementById('filterItemCat').addEventListener('change', e => {
+      state.filters.itemsCat = e.target.value;
+      renderItemsTable(getActiveProject());
+    });
+
+    // Add Item
+    document.getElementById('btnAddItem').addEventListener('click', () => {
+      const p = getActiveProject();
+      if (!p) return;
+      pushUndoSnapshot();
+      const nextNum = String(p.items.length + 1);
+      p.items.push({
+        id: window.TRParser.nextId('item'),
+        lote: '1',
+        item: nextNum,
+        catmat: '',
+        descricao: `Novo Item ${nextNum}`,
+        categoria: 'Outros',
+        unidade: 'UN',
+        quantidade: 1,
+        valorUnitario: 0,
+        valorTotal: 0,
+        garantia: '',
+        prazo: p.metadata?.prazoGlobal || '',
+        normas: [],
+        resumoSpecs: '',
+        status: 'Pendente',
+        observacao: '',
+        sourceLine: null
+      });
+      p.updatedAt = new Date().toISOString();
+      persistProjects();
+      renderWorkspace();
+      toast('Novo item adicionado à planilha.', 'info');
+    });
+
+    // Inline editing & actions on Items table
+    const itemsBody = document.getElementById('itemsTableBody');
+    itemsBody.addEventListener('change', e => {
+      const field = e.target.dataset.itemField;
+      if (!field) return;
+      const tr = e.target.closest('tr[data-item-id]');
+      if (!tr) return;
+      const p = getActiveProject();
+      const item = p?.items.find(i => i.id === tr.dataset.itemId);
+      if (!item) return;
+
+      pushUndoSnapshot();
+      const oldItemRef = `Item ${item.item}`;
+      if (field === 'quantidade' || field === 'valorUnitario') {
+        item[field] = Math.max(0, parseFloat(e.target.value) || 0);
+        item.valorTotal = Math.round((item.quantidade * item.valorUnitario + Number.EPSILON) * 100) / 100;
+      } else {
+        item[field] = e.target.value;
+      }
+
+      if (field === 'item' || field === 'descricao' || field === 'lote') {
+        p.specs.forEach(sp => {
+          if (sp.itemId === item.id || sp.itemRef === oldItemRef) {
+            sp.itemRef = `Item ${item.item}`;
+            sp.itemDescricao = item.descricao;
+            sp.lote = item.lote;
+          }
+        });
+      }
+
+      p.updatedAt = new Date().toISOString();
+      persistProjects();
+      renderWorkspace();
+    });
+
+    itemsBody.addEventListener('click', e => {
+      const filterBtn = e.target.closest('[data-filter-by-item]');
+      if (filterBtn) {
+        state.filters.specsItem = filterBtn.dataset.filterByItem;
+        setActiveTab('specs');
+        renderWorkspace();
+        return;
+      }
+      const dupBtn = e.target.closest('[data-dup-item]');
+      if (dupBtn) {
+        const p = getActiveProject();
+        const orig = p?.items.find(i => i.id === dupBtn.dataset.dupItem);
+        if (!orig) return;
+        pushUndoSnapshot();
+        const copy = {
+          ...orig,
+          id: window.TRParser.nextId('item'),
+          item: String(p.items.length + 1),
+          descricao: `${orig.descricao} (Cópia)`,
+          normas: [...(orig.normas || [])]
+        };
+        p.items.push(copy);
+        p.updatedAt = new Date().toISOString();
+        persistProjects();
+        renderWorkspace();
+        toast('Item duplicado.', 'info');
+        return;
+      }
+      const delBtn = e.target.closest('[data-delete-item]');
+      if (delBtn) {
+        const p = getActiveProject();
+        if (!p) return;
+        pushUndoSnapshot();
+        p.items = p.items.filter(i => i.id !== delBtn.dataset.deleteItem);
+        p.updatedAt = new Date().toISOString();
+        persistProjects();
+        renderWorkspace();
+      }
+    });
+
+    // Split View interactions
+    document.getElementById('splitSpecsList').addEventListener('click', e => {
+      const card = e.target.closest('[data-split-line]');
+      if (!card) return;
+      const lineNum = Number(card.dataset.splitLine);
+      if (lineNum) scrollToDocLine(lineNum);
+    });
+
+    const docViewer = document.getElementById('docViewer');
+    const btnAddSelection = document.getElementById('btnAddSelection');
+    docViewer.addEventListener('mouseup', () => {
+      const sel = window.getSelection();
+      const txt = sel ? sel.toString().replace(/\s+/g, ' ').trim() : '';
+      state.selectedDocText = txt.length >= 6 ? txt : '';
+      btnAddSelection.disabled = !state.selectedDocText;
+    });
+
+    btnAddSelection.addEventListener('click', () => {
+      const p = getActiveProject();
+      if (!p || !state.selectedDocText) return;
+      pushUndoSnapshot();
+      const targetId = document.getElementById('splitTargetItem').value;
+      const targetItem = p.items.find(i => i.id === targetId) || null;
+      const text = state.selectedDocText;
+      const colonIdx = text.indexOf(':');
+      let param = 'Requisito Selecionado';
+      let body = text;
+      if (colonIdx > 2 && colonIdx < 45) {
+        param = text.slice(0, colonIdx).trim();
+        body = text.slice(colonIdx + 1).trim();
+      }
+
+      p.specs.unshift({
+        id: window.TRParser.nextId('spec'),
+        itemId: targetItem ? targetItem.id : null,
+        itemRef: targetItem ? `Item ${targetItem.item}` : 'Geral (TR)',
+        itemDescricao: targetItem ? targetItem.descricao : 'Condições Gerais do TR',
+        lote: targetItem ? targetItem.lote : 'Geral',
+        parametro: param,
+        especificacao: body,
+        criticidade: window.TRParser.detectCriticality(body),
+        metrica: window.TRParser.extractMetrics(body).join(' ; '),
+        normas: window.TRParser.extractNorms(body),
+        conformidade: 'Pendente',
+        observacao: '',
+        sourceLine: null
+      });
+      state.selectedDocText = '';
+      btnAddSelection.disabled = true;
+      p.updatedAt = new Date().toISOString();
+      persistProjects();
+      renderWorkspace();
+      toast('Trecho adicionado à Matriz de Especificações!', 'success');
+    });
+
+    // Norms Matrix click -> filter specs
+    document.getElementById('normsMatrixContainer').addEventListener('click', e => {
+      const card = e.target.closest('[data-filter-norm]');
+      if (!card) return;
+      state.filters.specsSearch = card.dataset.filterNorm;
+      document.getElementById('specsSearch').value = state.filters.specsSearch;
+      setActiveTab('specs');
+      renderSpecsTable(getActiveProject());
+    });
+
+    // Keyboard shortcuts (Ctrl+Z / Ctrl+Y)
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y' && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        redo();
+      }
+    });
+  }
+
+  function setupDropZone(zoneId, inputId) {
+    const zone = document.getElementById(zoneId);
+    const input = document.getElementById(inputId);
+    if (!zone || !input) return;
+
+    zone.addEventListener('click', () => input.click());
+    zone.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        input.click();
+      }
+    });
+    input.addEventListener('change', () => {
+      if (input.files && input.files[0]) {
+        handleFileImport(input.files[0]);
+        input.value = '';
+      }
+    });
+    zone.addEventListener('dragover', e => {
+      e.preventDefault();
+      zone.classList.add('drag-over');
+    });
+    zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
+    zone.addEventListener('drop', e => {
+      e.preventDefault();
+      zone.classList.remove('drag-over');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) handleFileImport(file);
+    });
+  }
+
+  // ==================== HELPERS ====================
+
+  function scrollToDocLine(lineNum) {
+    setTimeout(() => {
+      const el = document.getElementById(`docLine_${lineNum}`);
+      if (!el) return;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.remove('pulse');
+      void el.offsetWidth;
+      el.classList.add('pulse');
+    }, 60);
+  }
+
+  function resetFilters() {
+    state.filters = {
+      specsSearch: '',
+      specsItem: '',
+      specsSection: '',
+      specsCrit: '',
+      specsComp: '',
+      itemsSearch: '',
+      itemsLote: '',
+      itemsCat: ''
+    };
+    const ss = document.getElementById('specsSearch');
+    const is = document.getElementById('itemsSearch');
+    if (ss) ss.value = '';
+    if (is) is.value = '';
+    ['filterSpecCrit', 'filterSpecComp'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    });
+  }
+
+  function closeModal(id) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = true;
+  }
+
+  function applySavedTheme() {
+    const saved = localStorage.getItem(STORAGE_THEME_KEY) || 'light';
+    document.documentElement.setAttribute('data-theme', saved);
+  }
+
+  function showLoading(msg) {
+    document.getElementById('loadingText').textContent = msg || 'Processando...';
+    document.getElementById('loadingOverlay').hidden = false;
+  }
+
+  function hideLoading() {
+    document.getElementById('loadingOverlay').hidden = true;
+  }
+
+  function toast(message, type = 'info') {
+    const container = document.getElementById('toastContainer');
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity 0.25s ease';
+      setTimeout(() => el.remove(), 260);
+    }, 3400);
+  }
+
+  function formatBrl(n) {
+    return (Number(n) || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  }
+
+  function critCssClass(c) {
+    if (c === 'Obrigatório') return 'crit-obrigatorio';
+    if (c === 'Mínimo') return 'crit-minimo';
+    if (c === 'Restrição') return 'crit-restricao';
+    return 'crit-desejavel';
+  }
+
+  function compCssClass(c) {
+    if (c === 'Atende') return 'comp-atende';
+    if (c === 'Parcial') return 'comp-parcial';
+    if (c === 'Não Atende') return 'comp-nao-atende';
+    if (c === 'Dúvida') return 'comp-duvida';
+    return 'comp-pendente';
+  }
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function truncate(str, max) {
+    if (!str || str.length <= max) return str || '';
+    return str.slice(0, max - 1) + '…';
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})();
