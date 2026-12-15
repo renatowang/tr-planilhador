@@ -269,6 +269,39 @@
     });
   }
 
+  function handleCreateManualProject({ text, title, itemName, defaultCriticality, resetElIds = [] }) {
+    const trimmed = (text || '').trim();
+    if (!trimmed) {
+      toast('Digite pelo menos uma especificação técnica (uma por linha).', 'error');
+      return;
+    }
+
+    const project = window.TRParser.createManualProject(trimmed, {
+      title,
+      itemName,
+      defaultCriticality
+    });
+
+    if (!project.specs.length) {
+      toast('Nenhuma especificação válida encontrada. Insira uma por linha.', 'error');
+      return;
+    }
+
+    resetElIds.forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    });
+    updateManualCounters();
+
+    addAndOpenProject(project);
+    setActiveTab('specs');
+    closeModal('importModal');
+    toast(
+      `Planilha criada manualmente com ${project.specs.length} ${project.specs.length === 1 ? 'especificação' : 'especificações'}!`,
+      'success'
+    );
+  }
+
   // ==================== VIEW SWITCHING ====================
 
   function showLanding() {
@@ -301,6 +334,7 @@
     const panels = {
       specs: 'tabSpecs',
       items: 'tabItems',
+      manual: 'tabManual',
       sections: 'tabSections',
       split: 'tabSplit',
       summary: 'tabSummary'
@@ -310,6 +344,7 @@
       if (el) el.hidden = key !== tabName;
     });
 
+    if (tabName === 'manual') renderManualTab();
     if (tabName === 'sections') renderSectionsView();
     if (tabName === 'split') renderSplitView();
     if (tabName === 'summary') renderSummaryView();
@@ -357,6 +392,7 @@
     renderSpecsTable(project);
     renderItemsTable(project);
 
+    if (state.activeTab === 'manual') renderManualTab();
     if (state.activeTab === 'sections') renderSectionsView();
     if (state.activeTab === 'split') renderSplitView();
     if (state.activeTab === 'summary') renderSummaryView();
@@ -536,6 +572,268 @@
     splitTarget.innerHTML =
       project.items.map(it => `<option value="${esc(it.id)}">Item ${esc(it.item)} — ${esc(truncate(it.descricao, 28))}</option>`).join('') +
       `<option value="">Geral (TR)</option>`;
+
+    // Workspace Manual Tab Target Item Select
+    populateManualTargetItems(project);
+  }
+
+  function populateManualTargetItems(project) {
+    const sel = document.getElementById('wsManualTargetItem');
+    if (!sel || !project) return;
+    const prev = sel.value;
+    const items = project.items || [];
+    const optionsHtml =
+      items
+        .map(it => `<option value="${esc(it.id)}">Item ${esc(it.item)} — ${esc(truncate(it.descricao, 42))}</option>`)
+        .join('') +
+      `<option value="">Geral (TR) — Sem vínculo a item específico</option>` +
+      `<option value="__new__">+ Criar novo item agora...</option>`;
+
+    sel.innerHTML = optionsHtml;
+
+    if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+      sel.value = prev;
+    } else if (state.filters.specsItem) {
+      const matched = items.find(it => `Item ${it.item}` === state.filters.specsItem);
+      sel.value = matched ? matched.id : items[0]?.id || '';
+    } else {
+      sel.value = items[0]?.id || '';
+    }
+
+    const wrap = document.getElementById('wsManualNewItemWrap');
+    if (wrap) wrap.hidden = sel.value !== '__new__';
+  }
+
+  function countNonEmptyLines(text) {
+    return String(text || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .split('\n')
+      .filter(l => l.trim().length > 0).length;
+  }
+
+  function formatSpecCountLabel(n) {
+    return `${n} ${n === 1 ? 'especificação' : 'especificações'}`;
+  }
+
+  function updateManualCounters() {
+    const landingTa = document.getElementById('manualTextarea');
+    const landingCount = document.getElementById('landingManualCount');
+    if (landingTa && landingCount) {
+      landingCount.textContent = formatSpecCountLabel(countNonEmptyLines(landingTa.value));
+    }
+
+    const modalTa = document.getElementById('modalManualTextarea');
+    const modalCount = document.getElementById('modalManualCount');
+    if (modalTa && modalCount) {
+      modalCount.textContent = formatSpecCountLabel(countNonEmptyLines(modalTa.value));
+    }
+  }
+
+  function renderManualTab() {
+    const project = getActiveProject();
+    if (!project) return;
+    populateManualTargetItems(project);
+    renderManualPreview();
+  }
+
+  function renderManualPreview() {
+    const project = getActiveProject();
+    const ta = document.getElementById('wsManualTextarea');
+    const countEl = document.getElementById('wsManualCount');
+    const badgeEl = document.getElementById('wsManualPreviewBadge');
+    const listEl = document.getElementById('wsManualPreviewList');
+    const btnAdd = document.getElementById('btnWsAddManualSpecs');
+    const btnLabel = document.getElementById('btnWsAddManualLabel');
+    if (!ta || !listEl) return;
+
+    const defaultCriticality = document.getElementById('wsManualCrit')?.value || '';
+    const stripBullets = document.getElementById('wsManualStripBullets')?.checked !== false;
+    const targetVal = document.getElementById('wsManualTargetItem')?.value || '';
+    let targetItem = null;
+    if (targetVal && targetVal !== '__new__' && project) {
+      targetItem = (project.items || []).find(it => it.id === targetVal) || null;
+    }
+
+    const parsed = window.TRParser.parseManualSpecs(ta.value, {
+      itemObj: targetItem,
+      defaultCriticality,
+      stripBullets,
+      sectionTitle: 'Lista Manual'
+    });
+
+    const n = parsed.length;
+    if (countEl) countEl.textContent = formatSpecCountLabel(n);
+    if (badgeEl) badgeEl.textContent = `${n} ${n === 1 ? 'linha' : 'linhas'}`;
+    if (btnAdd) btnAdd.disabled = n === 0;
+    if (btnLabel) {
+      btnLabel.textContent =
+        n > 0
+          ? `Adicionar ${n} ${n === 1 ? 'Especificação' : 'Especificações'} à Planilha`
+          : 'Adicionar à Planilha';
+    }
+
+    if (!n) {
+      listEl.innerHTML = `<div class="manual-preview-empty">
+        Digite ou cole suas especificações técnicas ao lado.<br />
+        Cada linha preenchida aparecerá aqui como uma especificação pronta para ser adicionada à planilha.
+      </div>`;
+      return;
+    }
+
+    const maxPreview = 150;
+    const visible = parsed.slice(0, maxPreview);
+    const cardsHtml = visible
+      .map((sp, idx) => {
+        const critClass = critCssClass(sp.criticidade);
+        const metricsTags = sp.metrica
+          ? sp.metrica.split(';').map(m => `<span class="tag-metric">${esc(m.trim())}</span>`).join('')
+          : '';
+        const normsTags = (sp.normas || []).map(nm => `<span class="tag-norm">${esc(nm)}</span>`).join('');
+        const tagsRow = metricsTags || normsTags ? `<div class="manual-preview-tags">${metricsTags}${normsTags}</div>` : '';
+
+        return `<div class="manual-preview-item">
+          <div class="manual-preview-top">
+            <span class="manual-preview-param"><span class="manual-preview-idx">#${idx + 1}</span>${esc(sp.parametro)}</span>
+            <span class="pill-select ${critClass}" style="width:auto;padding:2px 7px;font-size:10.5px">${esc(sp.criticidade)}</span>
+          </div>
+          <div class="manual-preview-body">${esc(sp.especificacao)}</div>
+          ${tagsRow}
+        </div>`;
+      })
+      .join('');
+
+    const overflowHtml =
+      n > maxPreview
+        ? `<div class="manual-preview-empty">… e mais ${n - maxPreview} especificações (todas serão adicionadas à planilha).</div>`
+        : '';
+
+    listEl.innerHTML = cardsHtml + overflowHtml;
+  }
+
+  function addManualSpecsToActiveProject() {
+    const p = getActiveProject();
+    if (!p) return;
+
+    const ta = document.getElementById('wsManualTextarea');
+    const raw = (ta?.value || '').trim();
+    if (!raw) {
+      toast('Digite pelo menos uma especificação técnica (uma por linha).', 'error');
+      return;
+    }
+
+    const targetSelect = document.getElementById('wsManualTargetItem');
+    const targetVal = targetSelect?.value || '';
+    const newItemInput = document.getElementById('wsManualNewItemName');
+    const defaultCriticality = document.getElementById('wsManualCrit')?.value || '';
+    const stripBullets = document.getElementById('wsManualStripBullets')?.checked !== false;
+    const goToSpecs = document.getElementById('wsManualGoToSpecs')?.checked !== false;
+
+    let targetItem = null;
+    let createdNewItem = false;
+
+    if (targetVal === '__new__') {
+      const desc = (newItemInput?.value || '').trim();
+      if (!desc) {
+        toast('Informe a descrição do novo item para vincular as especificações.', 'error');
+        newItemInput?.focus();
+        return;
+      }
+      createdNewItem = true;
+    } else if (targetVal) {
+      targetItem = (p.items || []).find(it => it.id === targetVal) || null;
+    }
+
+    pushUndoSnapshot();
+
+    if (createdNewItem) {
+      const desc = newItemInput.value.trim();
+      const nextNum = String((p.items || []).length + 1);
+      targetItem = {
+        id: window.TRParser.nextId('item'),
+        lote: '1',
+        item: nextNum,
+        catmat: '',
+        descricao: desc,
+        categoria: window.TRParser.classifyCategory(desc),
+        unidade: 'UN',
+        quantidade: 1,
+        valorUnitario: 0,
+        valorTotal: 0,
+        garantia: '',
+        prazo: p.metadata?.prazoGlobal || '',
+        normas: [],
+        resumoSpecs: '',
+        status: 'Pendente',
+        observacao: '',
+        sourceLine: null,
+        sectionId: null,
+        sectionTitle: 'Lista Manual'
+      };
+      p.items.push(targetItem);
+    }
+
+    const newSpecs = window.TRParser.parseManualSpecs(raw, {
+      itemObj: targetItem,
+      defaultCriticality,
+      stripBullets,
+      sectionTitle: 'Lista Manual'
+    });
+
+    if (!newSpecs.length) {
+      toast('Nenhuma especificação válida encontrada.', 'error');
+      return;
+    }
+
+    p.specs.push(...newSpecs);
+
+    if (targetItem) {
+      const itemSpecs = p.specs.filter(s => s.itemId === targetItem.id);
+      const normsSet = new Set(targetItem.normas || []);
+      newSpecs.forEach(s => (s.normas || []).forEach(n => normsSet.add(n)));
+      targetItem.normas = Array.from(normsSet);
+      if (targetItem.categoria === 'Outros') {
+        const combined = [targetItem.descricao, ...itemSpecs.map(s => `${s.parametro} ${s.especificacao}`)].join(' ');
+        targetItem.categoria = window.TRParser.classifyCategory(combined);
+      }
+      targetItem.resumoSpecs = itemSpecs
+        .slice(0, 4)
+        .map(s => `${s.parametro}: ${truncate(s.especificacao, 68)}`)
+        .join(' | ');
+    }
+
+    // Clear editor & reset new-item field
+    ta.value = '';
+    if (createdNewItem && newItemInput) {
+      newItemInput.value = '';
+    }
+
+    // Ensure active filter won't hide newly added specs if switching to specs tab
+    const addedRef = targetItem ? `Item ${targetItem.item}` : 'Geral (TR)';
+    if (state.filters.specsItem && state.filters.specsItem !== addedRef) {
+      state.filters.specsItem = '';
+    }
+
+    p.updatedAt = new Date().toISOString();
+    persistProjects();
+    renderWorkspace();
+
+    if (createdNewItem && targetSelect && targetItem) {
+      targetSelect.value = targetItem.id;
+      const wrap = document.getElementById('wsManualNewItemWrap');
+      if (wrap) wrap.hidden = true;
+    }
+
+    renderManualPreview();
+
+    if (goToSpecs) {
+      setActiveTab('specs');
+    }
+
+    toast(
+      `${newSpecs.length} ${newSpecs.length === 1 ? 'especificação adicionada' : 'especificações adicionadas'} em ${addedRef}!`,
+      'success'
+    );
   }
 
   function getFilteredSpecs(project) {
@@ -895,6 +1193,7 @@
         document.querySelectorAll('[data-import-tab]').forEach(b => b.classList.toggle('active', b === btn));
         document.getElementById('importTabUpload').hidden = tab !== 'upload';
         document.getElementById('importTabPaste').hidden = tab !== 'paste';
+        document.getElementById('importTabManual').hidden = tab !== 'manual';
       });
     });
 
@@ -905,6 +1204,7 @@
         document.querySelectorAll('[data-modal-import-tab]').forEach(b => b.classList.toggle('active', b === btn));
         document.getElementById('modalTabUpload').hidden = tab !== 'upload';
         document.getElementById('modalTabPaste').hidden = tab !== 'paste';
+        document.getElementById('modalTabManual').hidden = tab !== 'manual';
         document.getElementById('modalTabSamples').hidden = tab !== 'samples';
       });
     });
@@ -925,6 +1225,58 @@
       const customTitle = document.getElementById('modalPasteTitle').value.trim();
       processRawText(text, { format: 'Texto Colado', customTitle });
     });
+
+    // Manual list (Landing & Modal)
+    document.getElementById('manualTextarea').addEventListener('input', updateManualCounters);
+    document.getElementById('modalManualTextarea').addEventListener('input', updateManualCounters);
+
+    document.getElementById('btnCreateManualProject').addEventListener('click', () => {
+      handleCreateManualProject({
+        text: document.getElementById('manualTextarea').value,
+        title: document.getElementById('manualTitleInput').value.trim(),
+        itemName: document.getElementById('manualItemInput').value.trim(),
+        defaultCriticality: document.getElementById('manualCritSelect').value,
+        resetElIds: ['manualTextarea', 'manualTitleInput', 'manualItemInput']
+      });
+    });
+
+    document.getElementById('btnModalCreateManual').addEventListener('click', () => {
+      handleCreateManualProject({
+        text: document.getElementById('modalManualTextarea').value,
+        title: document.getElementById('modalManualTitle').value.trim(),
+        itemName: document.getElementById('modalManualItem').value.trim(),
+        defaultCriticality: document.getElementById('modalManualCrit').value,
+        resetElIds: ['modalManualTextarea', 'modalManualTitle', 'modalManualItem']
+      });
+    });
+
+    // Workspace Manual Tab events
+    document.getElementById('btnOpenManualTab').addEventListener('click', () => {
+      setActiveTab('manual');
+      setTimeout(() => document.getElementById('wsManualTextarea')?.focus(), 40);
+    });
+
+    document.getElementById('wsManualTargetItem').addEventListener('change', e => {
+      const wrap = document.getElementById('wsManualNewItemWrap');
+      if (wrap) wrap.hidden = e.target.value !== '__new__';
+      if (e.target.value === '__new__') {
+        setTimeout(() => document.getElementById('wsManualNewItemName')?.focus(), 20);
+      }
+      renderManualPreview();
+    });
+
+    document.getElementById('wsManualTextarea').addEventListener('input', renderManualPreview);
+    document.getElementById('wsManualCrit').addEventListener('change', renderManualPreview);
+    document.getElementById('wsManualStripBullets').addEventListener('change', renderManualPreview);
+
+    document.getElementById('btnWsClearManual').addEventListener('click', () => {
+      const ta = document.getElementById('wsManualTextarea');
+      if (ta) ta.value = '';
+      renderManualPreview();
+      ta?.focus();
+    });
+
+    document.getElementById('btnWsAddManualSpecs').addEventListener('click', addManualSpecsToActiveProject);
 
     // Sample clicks (delegated)
     document.body.addEventListener('click', e => {

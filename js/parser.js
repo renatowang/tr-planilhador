@@ -1344,11 +1344,211 @@ ${scopedText.slice(0, 48000)}`;
     };
   }
 
+  /**
+   * Parse a single manually entered line into a technical specification object.
+   * Every non-empty line becomes 1 specification (no minimum length filtering).
+   */
+  function parseManualSpecLine(rawLine, options = {}) {
+    const trimmed = String(rawLine ?? '').replace(/\u00A0/g, ' ').trim();
+    if (!trimmed) return null;
+
+    const stripBullets = options.stripBullets !== false;
+    let cleaned = trimmed;
+    if (stripBullets) {
+      const stripped = trimmed
+        .replace(/^(?:\d+(?:\.\d+)*[.)]\s+|\d+(?:\.\d+)+\s+|[a-z]\)\s+|[-•▪▸*◦–—]\s+)/i, '')
+        .trim();
+      if (stripped) cleaned = stripped;
+    }
+
+    let parametro = '';
+    let especificacao = cleaned;
+
+    // Support pasting 2 columns from Excel/Sheets ("Parâmetro\tEspecificação")
+    if (cleaned.includes('\t')) {
+      const parts = cleaned
+        .split('\t')
+        .map(p => p.trim())
+        .filter(Boolean);
+      if (parts.length >= 2 && parts[0].length <= 60) {
+        parametro = parts[0];
+        especificacao = parts.slice(1).join(' — ');
+      }
+    }
+
+    // Support "Parâmetro: Especificação" syntax
+    if (!parametro) {
+      const kv = cleaned.match(/^([^:]{2,52}):\s+(.+)$/);
+      if (kv && !/^https?$/i.test(kv[1].trim()) && !/^\d+$/.test(kv[1].trim())) {
+        parametro = kv[1].trim();
+        especificacao = kv[2].trim();
+      } else {
+        parametro = inferParameter(cleaned);
+      }
+    }
+
+    const spec = createSpecObject(
+      options.itemObj || null,
+      parametro,
+      especificacao,
+      options.lineNum || null,
+      options.section || null
+    );
+
+    if (!options.section && options.sectionTitle) {
+      spec.sectionTitle = options.sectionTitle;
+    }
+    if (
+      options.defaultCriticality &&
+      ['Obrigatório', 'Mínimo', 'Restrição', 'Desejável'].includes(options.defaultCriticality)
+    ) {
+      spec.criticidade = options.defaultCriticality;
+    }
+
+    return spec;
+  }
+
+  /**
+   * Parse a multi-line text strictly 1 non-empty line = 1 technical specification.
+   */
+  function parseManualSpecs(rawText, options = {}) {
+    const text = String(rawText ?? '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
+    const lines = text.split('\n');
+    const specs = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const spec = parseManualSpecLine(lines[i], {
+        ...options,
+        lineNum: options.keepSourceLines ? i + 1 : null
+      });
+      if (spec) specs.push(spec);
+    }
+
+    return specs;
+  }
+
+  /**
+   * Create a full TRSheet project from a manual line-by-line list of specifications.
+   */
+  function createManualProject(rawText, options = {}) {
+    const text = normalizeText(rawText || '');
+    const lines = text ? text.split('\n') : [];
+    const title = (options.title || '').trim() || 'Lista Manual de Especificações';
+    const itemName = (options.itemName || '').trim();
+
+    const section = buildSectionObject(
+      'termo_referencia',
+      'Lista Manual de Especificações',
+      1,
+      Math.max(lines.length, 1),
+      lines.length ? lines : ['']
+    );
+    section.shortLabel = 'Lista Manual';
+
+    const items = [];
+    let targetItem = null;
+    if (itemName) {
+      targetItem = {
+        id: nextId('item'),
+        lote: '1',
+        item: '1',
+        catmat: '',
+        descricao: itemName,
+        categoria: classifyCategory(itemName),
+        unidade: 'UN',
+        quantidade: 1,
+        valorUnitario: 0,
+        valorTotal: 0,
+        garantia: '',
+        prazo: '',
+        normas: [],
+        resumoSpecs: '',
+        status: 'Pendente',
+        observacao: '',
+        sourceLine: null,
+        sectionId: section.id,
+        sectionTitle: section.shortLabel
+      };
+      items.push(targetItem);
+    }
+
+    const specs = parseManualSpecs(text, {
+      itemObj: targetItem,
+      section,
+      defaultCriticality: options.defaultCriticality || '',
+      stripBullets: options.stripBullets !== false,
+      keepSourceLines: true
+    });
+
+    const lineHighlights = {};
+    specs.forEach(sp => {
+      if (sp.sourceLine) {
+        lineHighlights[sp.sourceLine] = {
+          type: 'spec',
+          refId: sp.id,
+          sectionId: section.id
+        };
+      }
+    });
+
+    if (targetItem) {
+      const combinedText = [targetItem.descricao, ...specs.map(s => `${s.parametro} ${s.especificacao}`)].join(' ');
+      if (targetItem.categoria === 'Outros') {
+        targetItem.categoria = classifyCategory(combinedText);
+      }
+      const normsSet = new Set();
+      extractNorms(targetItem.descricao).forEach(n => normsSet.add(n));
+      specs.forEach(s => (s.normas || []).forEach(n => normsSet.add(n)));
+      targetItem.normas = Array.from(normsSet);
+
+      const warrantySpec = specs.find(s => /garantia/i.test(s.parametro) || /\bgarantia\b/i.test(s.especificacao));
+      if (warrantySpec) targetItem.garantia = extractWarrantySummary(warrantySpec.especificacao);
+
+      const prazoSpec = specs.find(s => /prazo|entrega/i.test(s.parametro));
+      if (prazoSpec) targetItem.prazo = extractDeadlineSummary(prazoSpec.especificacao);
+
+      targetItem.resumoSpecs = specs.length
+        ? specs.slice(0, 4).map(s => `${s.parametro}: ${truncate(s.especificacao, 68)}`).join(' | ')
+        : 'Sem especificações detalhadas vinculadas';
+      section.extractedItems = 1;
+    }
+
+    section.extractedSpecs = specs.length;
+
+    return {
+      _trsheetVersion: 2,
+      id: nextId('proj'),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      sourceName: title,
+      sourceFormat: 'Lista Manual',
+      metadata: {
+        titulo: title,
+        orgao: '',
+        processo: '',
+        modalidade: 'Entrada Manual',
+        objeto: itemName || title,
+        prazoGlobal: targetItem?.prazo || ''
+      },
+      sections: [section],
+      items,
+      specs,
+      rawText: text,
+      lineHighlights
+    };
+  }
+
   return {
     SECTION_META,
     detectEditalSections,
     parse,
     parseWithAI,
+    parseManualSpecLine,
+    parseManualSpecs,
+    createManualProject,
+    inferParameter,
     extractNorms,
     extractMetrics,
     detectCriticality,

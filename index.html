@@ -103,6 +103,7 @@
           <div class="import-tabs">
             <button class="import-tab active" data-import-tab="upload">Importar Arquivo</button>
             <button class="import-tab" data-import-tab="paste">Colar Texto do TR</button>
+            <button class="import-tab" data-import-tab="manual">Lista Manual</button>
           </div>
 
           <div id="importTabUpload" class="import-pane">
@@ -142,6 +143,34 @@
               <button class="btn btn-primary" id="btnParsePasted">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                 <span>Planilhar Especificações</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="importTabManual" class="import-pane" hidden>
+            <label for="manualTextarea" class="field-label">Insira as especificações técnicas manualmente — <strong>uma especificação por linha</strong>:</label>
+            <p class="manual-hint">
+              Cada linha preenchida vira uma linha na planilha. Você pode usar <code>Parâmetro: descrição</code> (ou colar 2 colunas do Excel) para nomear o parâmetro, ou apenas digitar o requisito diretamente.
+            </p>
+            <div class="manual-meta-grid">
+              <input type="text" id="manualTitleInput" class="input-sm" placeholder="Nome do projeto (ex.: Especificações Notebooks)" />
+              <input type="text" id="manualItemInput" class="input-sm" placeholder="Item / Equipamento (opcional — ex.: Notebook 14&quot;)" />
+            </div>
+            <textarea id="manualTextarea" class="paste-textarea manual-textarea" placeholder="Processador: mínimo 10 núcleos e frequência turbo de 4,4 GHz&#10;Memória RAM: mínimo 16 GB DDR5 expansível até 32 GB&#10;Armazenamento SSD NVMe de 512 GB PCIe Gen4&#10;Tela 14 polegadas Full HD antirreflexo mínimo 250 nits&#10;Certificação ANATEL e conformidade com norma ABNT NBR 14136&#10;Garantia mínima de 36 meses on-site"></textarea>
+            <div class="paste-footer manual-footer">
+              <div class="manual-footer-left">
+                <span class="manual-count-pill" id="landingManualCount">0 especificações</span>
+                <select id="manualCritSelect" class="select-sm" title="Criticidade padrão">
+                  <option value="">Criticidade: Automática</option>
+                  <option value="Obrigatório">Criticidade: Obrigatório</option>
+                  <option value="Mínimo">Criticidade: Mínimo</option>
+                  <option value="Restrição">Criticidade: Restrição</option>
+                  <option value="Desejável">Criticidade: Desejável</option>
+                </select>
+              </div>
+              <button class="btn btn-primary" id="btnCreateManualProject">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span>Criar Planilha</span>
               </button>
             </div>
           </div>
@@ -247,6 +276,10 @@
           <span>Planilha de Itens</span>
           <span class="tab-badge" id="badgeItemsCount">0</span>
         </button>
+        <button class="ws-tab" data-tab="manual" role="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          <span>Lista Manual</span>
+        </button>
         <button class="ws-tab" data-tab="sections" role="tab">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>
           <span>Seções do Edital</span>
@@ -292,6 +325,9 @@
           <div class="toolbar-right">
             <button class="btn btn-secondary btn-xs" id="btnBulkAttend" title="Marcar especificações visíveis como Atende">
               ✓ Marcar visíveis como Atende
+            </button>
+            <button class="btn btn-secondary btn-xs" id="btnOpenManualTab" title="Inserir várias especificações linha a linha">
+              + Lista Manual
             </button>
             <button class="btn btn-primary btn-xs" id="btnAddSpec">+ Nova Especificação</button>
           </div>
@@ -357,6 +393,82 @@
             <tbody id="itemsTableBody"></tbody>
             <tfoot id="itemsTableFoot"></tfoot>
           </table>
+        </div>
+      </section>
+
+      <!-- TAB: LISTA MANUAL (LINHA A LINHA) -->
+      <section id="tabManual" class="tab-panel" hidden>
+        <div class="manual-ws-layout">
+          <div class="card manual-ws-editor">
+            <div class="card-header-inline">
+              <div>
+                <h3>Inserir Especificações Linha a Linha</h3>
+                <p class="card-desc" style="margin-bottom:0">
+                  Digite ou cole uma especificação técnica por linha. Cada linha preenchida será adicionada como uma especificação separada na planilha, com detecção automática de parâmetro, métricas e normas.
+                </p>
+              </div>
+            </div>
+
+            <div class="manual-controls-grid">
+              <div class="manual-control-group">
+                <label for="wsManualTargetItem" class="field-label">Vincular ao Item</label>
+                <select id="wsManualTargetItem" class="select-full"></select>
+              </div>
+              <div class="manual-control-group">
+                <label for="wsManualCrit" class="field-label">Criticidade</label>
+                <select id="wsManualCrit" class="select-full">
+                  <option value="">Detectar automaticamente</option>
+                  <option value="Obrigatório">Obrigatório</option>
+                  <option value="Mínimo">Mínimo</option>
+                  <option value="Restrição">Restrição</option>
+                  <option value="Desejável">Desejável</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="manual-new-item-row" id="wsManualNewItemWrap" hidden>
+              <label for="wsManualNewItemName" class="field-label">Descrição do Novo Item</label>
+              <input type="text" id="wsManualNewItemName" class="input-full" placeholder="Ex.: Switch Gerenciável 48 portas Gigabit PoE+" />
+            </div>
+
+            <div class="manual-textarea-wrap">
+              <div class="manual-textarea-head">
+                <label for="wsManualTextarea" class="field-label" style="margin-bottom:0">Lista de Especificações (1 linha = 1 especificação)</label>
+                <span class="manual-count-pill" id="wsManualCount">0 especificações</span>
+              </div>
+              <textarea id="wsManualTextarea" class="paste-textarea manual-ws-textarea" placeholder="Processador: mínimo 10 núcleos, 4,4 GHz&#10;Memória RAM: mínimo 16 GB DDR5&#10;Armazenamento SSD NVMe de 512 GB&#10;Tela 14 polegadas Full HD mínimo 250 nits&#10;Certificação ANATEL e norma ABNT NBR 14136&#10;Garantia mínima de 36 meses on-site"></textarea>
+            </div>
+
+            <div class="manual-options-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="wsManualStripBullets" checked />
+                <span>Remover marcadores de lista no início (<code>-</code>, <code>•</code>, <code>1.</code>, <code>a)</code>)</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="wsManualGoToSpecs" checked />
+                <span>Abrir aba de Especificações após adicionar</span>
+              </label>
+            </div>
+
+            <div class="manual-ws-actions">
+              <button class="btn btn-ghost btn-sm" id="btnWsClearManual">Limpar</button>
+              <button class="btn btn-primary" id="btnWsAddManualSpecs" disabled>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span id="btnWsAddManualLabel">Adicionar à Planilha</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card manual-ws-preview">
+            <div class="card-header-inline">
+              <h3>Pré-visualização em Tempo Real</h3>
+              <span class="badge-muted" id="wsManualPreviewBadge">0 itens</span>
+            </div>
+            <p class="card-desc">
+              Confira como cada linha será estruturada antes de adicionar à planilha. Use <code>Parâmetro: descrição</code> para definir o parâmetro manualmente.
+            </p>
+            <div id="wsManualPreviewList" class="manual-preview-list"></div>
+          </div>
         </div>
       </section>
 
@@ -441,6 +553,7 @@
         <div class="import-tabs">
           <button class="import-tab active" data-modal-import-tab="upload">Arquivo (PDF / DOCX / TXT / CSV)</button>
           <button class="import-tab" data-modal-import-tab="paste">Colar Texto</button>
+          <button class="import-tab" data-modal-import-tab="manual">Lista Manual</button>
           <button class="import-tab" data-modal-import-tab="samples">Modelos Prontos</button>
         </div>
         <div id="modalTabUpload" class="import-pane">
@@ -457,6 +570,29 @@
           <div class="paste-footer">
             <input type="text" id="modalPasteTitle" class="input-sm" placeholder="Título do TR (opcional)" />
             <button class="btn btn-primary" id="btnModalParsePasted">Planilhar Texto</button>
+          </div>
+        </div>
+        <div id="modalTabManual" class="import-pane" hidden>
+          <p class="manual-hint" style="margin-top:0">
+            Insira <strong>uma especificação técnica por linha</strong>. Opcionalmente use <code>Parâmetro: descrição</code> ou cole 2 colunas do Excel.
+          </p>
+          <div class="manual-meta-grid">
+            <input type="text" id="modalManualTitle" class="input-sm" placeholder="Nome do projeto (opcional)" />
+            <input type="text" id="modalManualItem" class="input-sm" placeholder="Item / Equipamento (opcional)" />
+          </div>
+          <textarea id="modalManualTextarea" class="paste-textarea manual-textarea" placeholder="Processador: mínimo 10 núcleos, 4,4 GHz&#10;Memória RAM: mínimo 16 GB DDR5&#10;Armazenamento SSD NVMe de 512 GB&#10;Garantia mínima de 36 meses on-site"></textarea>
+          <div class="paste-footer manual-footer">
+            <div class="manual-footer-left">
+              <span class="manual-count-pill" id="modalManualCount">0 especificações</span>
+              <select id="modalManualCrit" class="select-sm" title="Criticidade padrão">
+                <option value="">Criticidade: Automática</option>
+                <option value="Obrigatório">Criticidade: Obrigatório</option>
+                <option value="Mínimo">Criticidade: Mínimo</option>
+                <option value="Restrição">Criticidade: Restrição</option>
+                <option value="Desejável">Criticidade: Desejável</option>
+              </select>
+            </div>
+            <button class="btn btn-primary" id="btnModalCreateManual">Criar Planilha</button>
           </div>
         </div>
         <div id="modalTabSamples" class="import-pane" hidden>
