@@ -2095,7 +2095,17 @@
         window.TRExporters.exportJson(p);
         toast('Backup do projeto (.json) exportado!', 'success');
       } else if (mode === 'print') {
+        const prevTitle = document.title;
+        if (window.TRExporters && typeof window.TRExporters.buildExportBaseName === 'function') {
+          document.title = window.TRExporters.buildExportBaseName(p);
+        }
+        const restoreTitle = () => {
+          document.title = prevTitle;
+          window.removeEventListener('afterprint', restoreTitle);
+        };
+        window.addEventListener('afterprint', restoreTitle);
         window.print();
+        setTimeout(restoreTitle, 1500);
       }
       exportDropdown.hidden = true;
     });

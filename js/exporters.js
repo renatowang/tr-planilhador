@@ -4,12 +4,22 @@ window.TRExporters = (function () {
   'use strict';
 
   function sanitizeFilename(name) {
-    return (name || 'termo_de_referencia')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-zA-Z0-9_-]+/g, '_')
-      .replace(/^_+|_+$/g, '')
-      .slice(0, 60) || 'termo_de_referencia';
+    const cleaned = String(name || '')
+      .replace(/[\\/]+/g, '-')
+      .replace(/[<>:"|?*\x00-\x1F]+/g, '')
+      .replace(/\s+/g, ' ')
+      .replace(/^[.\s-]+|[.\s-]+$/g, '')
+      .slice(0, 90)
+      .trim();
+    return cleaned || 'projeto';
+  }
+
+  function buildExportBaseName(project, middleSuffix = '') {
+    const rawName = project?.metadata?.titulo || project?.sourceName || 'projeto';
+    let base = sanitizeFilename(rawName);
+    // Avoid duplicating "-análise" if project name already ends with it
+    base = base.replace(/-an[áa]lise$/i, '').trim() || 'projeto';
+    return middleSuffix ? `${base}-${middleSuffix}-análise` : `${base}-análise`;
   }
 
   function downloadBlob(blob, fileName) {
@@ -120,8 +130,8 @@ window.TRExporters = (function () {
     }
 
     const blob = new Blob(['\uFEFF' + csvLines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
-    const suffix = isItems ? 'planilha_itens' : 'especificacoes_tecnicas';
-    downloadBlob(blob, `${sanitizeFilename(project.metadata?.titulo)}_${suffix}.csv`);
+    const middle = isItems ? 'itens' : '';
+    downloadBlob(blob, `${buildExportBaseName(project, middle)}.csv`);
   }
 
   async function copyTsvToClipboard(project, mode = 'specs') {
@@ -155,7 +165,7 @@ window.TRExporters = (function () {
 
   function exportJson(project) {
     const blob = new Blob([JSON.stringify(project, null, 2)], { type: 'application/json;charset=utf-8' });
-    downloadBlob(blob, `${sanitizeFilename(project.metadata?.titulo)}_projeto.json`);
+    downloadBlob(blob, `${buildExportBaseName(project)}.json`);
   }
 
   // ==================== NATIVE MULTI-SHEET XLSX (OOXML ZIP) ====================
@@ -479,7 +489,7 @@ window.TRExporters = (function () {
     const blob = new Blob([zipBytes], {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     });
-    downloadBlob(blob, `${sanitizeFilename(meta.titulo)}_planilha_TR.xlsx`);
+    downloadBlob(blob, `${buildExportBaseName(project)}.xlsx`);
   }
 
   // Minimal IEEE 802.3 CRC32 + Uncompressed ZIP builder (100% standard, zero dependencies)
@@ -589,6 +599,7 @@ window.TRExporters = (function () {
   }
 
   return {
+    buildExportBaseName,
     exportXlsx,
     exportCsv,
     copyTsvToClipboard,
