@@ -1,5 +1,7 @@
-// TRSheet Storage & Supabase Cloud Sync Layer
-// Local-first persistence (localStorage fallback always active) + optional Supabase PostgreSQL sync when signed in.
+// TRSheet Storage, Permissions & Supabase Cloud Sync Layer
+// - Supports Owner / Editor / Viewer permissions per project
+// - Supports anonymous (no-login) access to unowned (owner_id IS NULL) projects ONLY
+// - Keeps localStorage offline fallback always active while isolating owned projects from unauthenticated sessions
 
 window.TRStorage = (function () {
   'use strict';
@@ -10,7 +12,7 @@ window.TRStorage = (function () {
   const STORAGE_PROJECTS_KEY = 'trsheet_projects_v1';
   const STORAGE_ACTIVE_KEY = 'trsheet_active_id_v1';
   const STORAGE_PENDING_KEY = 'trsheet_pending_sync_v1';
-  const MAX_LOCAL_PROJECTS = 20;
+  const MAX_LOCAL_PROJECTS = 30;
 
   let client = null;
   let currentUser = null;
@@ -41,6 +43,36 @@ window.TRStorage = (function () {
 
   function getUser() {
     return currentUser;
+  }
+
+  // ==================== ROLE & PERMISSION HELPERS ====================
+
+  function getProjectRole(project) {
+    if (!project) return 'public';
+    if (project._accessRole) return project._accessRole;
+    if (!project._ownerId) return 'public';
+    if (currentUser && project._ownerId === currentUser.id) return 'owner';
+    return 'viewer';
+  }
+
+  function canEditProject(project) {
+    return getProjectRole(project) !== 'viewer';
+  }
+
+  function canDeleteProject(project) {
+    const role = getProjectRole(project);
+    return role === 'owner' || role === 'public';
+  }
+
+  function canManagePermissions(project) {
+    return Boolean(currentUser) && getProjectRole(project) === 'owner';
+  }
+
+  function getRoleLabel(role) {
+    if (role === 'owner') return 'Proprietário';
+    if (role === 'editor') return 'Editor';
+    if (role === 'viewer') return 'Somente visualização';
+    return 'Sem proprietário';
   }
 
   function getSyncState() {
@@ -82,15 +114,22 @@ window.TRStorage = (function () {
 
   // ==================== LOCAL FALLBACK (localStorage) ====================
 
-  function loadLocalProjects() {
+  function loadLocalProjects({ allowOwned = false } = {}) {
     try {
       const raw = localStorage.getItem(STORAGE_PROJECTS_KEY);
-      const projects = raw ? JSON.parse(raw) : [];
+      let projects = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(projects)) projects = [];
+
+      // Security: unauthenticated mode must NEVER see projects that have an owner
+      if (!allowOwned && !currentUser) {
+        projects = projects.filter(p => !p._ownerId);
+      }
+
       let activeId = localStorage.getItem(STORAGE_ACTIVE_KEY) || null;
       if (activeId && !projects.some(p => p.id === activeId)) {
         activeId = null;
       }
-      return { projects: Array.isArray(projects) ? projects : [], activeId };
+      return { projects, activeId };
     } catch (_) {
       return { projects: [], activeId: null };
     }
@@ -98,9 +137,12 @@ window.TRStorage = (function () {
 
   function saveLocalProjects(projects, activeId) {
     try {
-      const toSave = (projects || []).slice(0, MAX_LOCAL_PROJECTS);
+      const list = Array.isArray(projects) ? projects : [];
+      // In unauthenticated mode, never persist owned projects locally
+      const filtered = currentUser ? list : list.filter(p => !p._ownerId);
+      const toSave = filtered.slice(0, MAX_LOCAL_PROJECTS);
       localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(toSave));
-      if (activeId) {
+      if (activeId && toSave.some(p => p.id === activeId)) {
         localStorage.setItem(STORAGE_ACTIVE_KEY, activeId);
       } else {
         localStorage.removeItem(STORAGE_ACTIVE_KEY);
@@ -110,6 +152,14 @@ window.TRStorage = (function () {
       console.warn('Falha ao salvar no localStorage:', e);
       return false;
     }
+  }
+
+  function clearOwnedLocalProjects() {
+    const { projects } = loadLocalProjects({ allowOwned: true });
+    const unownedOnly = projects.filter(p => !p._ownerId);
+    saveLocalProjects(unownedOnly, null);
+    setPendingQueue({ upsert: [], delete: [] });
+    return unownedOnly;
   }
 
   function getPendingQueue() {
@@ -129,14 +179,14 @@ window.TRStorage = (function () {
     try {
       localStorage.setItem(STORAGE_PENDING_KEY, JSON.stringify(q));
     } catch (_) {
-      // Ignore storage quota errors on queue metadata
+      // Ignore quota errors on queue metadata
     }
   }
 
   function enqueueUpsert(projectId) {
     if (!projectId) return;
     const q = getPendingQueue();
-    q.delete = q.delete.filter(id => id !== projectId);
+    q.delete = q.delete.filter(entry => (typeof entry === 'string' ? entry : entry.id) !== projectId);
     if (!q.upsert.includes(projectId)) q.upsert.push(projectId);
     setPendingQueue(q);
   }
@@ -147,17 +197,21 @@ window.TRStorage = (function () {
     setPendingQueue(q);
   }
 
-  function enqueueDelete(projectId) {
-    if (!projectId) return;
+  function enqueueDelete(project) {
+    const id = typeof project === 'string' ? project : project?.id;
+    const cloudId = typeof project === 'object' ? project?._cloudId || null : null;
+    if (!id) return;
     const q = getPendingQueue();
-    q.upsert = q.upsert.filter(id => id !== projectId);
-    if (!q.delete.includes(projectId)) q.delete.push(projectId);
+    q.upsert = q.upsert.filter(x => x !== id);
+    if (!q.delete.some(entry => (typeof entry === 'string' ? entry : entry.id) === id)) {
+      q.delete.push({ id, cloudId });
+    }
     setPendingQueue(q);
   }
 
-  function dequeueDelete(projectId) {
+  function dequeueDelete(id) {
     const q = getPendingQueue();
-    q.delete = q.delete.filter(id => id !== projectId);
+    q.delete = q.delete.filter(entry => (typeof entry === 'string' ? entry : entry.id) !== id);
     setPendingQueue(q);
   }
 
@@ -210,9 +264,23 @@ window.TRStorage = (function () {
         sourceLine: sp.source_line ?? null
       }));
 
+    const ownerId = row.owner_id || null;
+    let accessRole = 'public';
+    if (ownerId) {
+      if (currentUser && ownerId === currentUser.id) {
+        accessRole = 'owner';
+      } else {
+        const members = Array.isArray(row.tr_project_members) ? row.tr_project_members : [];
+        const membership = currentUser ? members.find(m => m.user_id === currentUser.id) : null;
+        accessRole = membership?.role === 'editor' ? 'editor' : 'viewer';
+      }
+    }
+
     return {
       _trsheetVersion: row.trsheet_version || 2,
       _cloudId: row.id,
+      _ownerId: ownerId,
+      _accessRole: accessRole,
       id: row.client_id,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -235,7 +303,6 @@ window.TRStorage = (function () {
   }
 
   function sanitizeProjectPayload(project) {
-    // Ensure unique client IDs for items and specs before atomic upsert
     const seenItems = new Set();
     const items = (project.items || []).map((it, idx) => {
       let id = String(it.id || `item_${idx + 1}`);
@@ -254,6 +321,7 @@ window.TRStorage = (function () {
 
     return {
       _trsheetVersion: project._trsheetVersion || 2,
+      _cloudId: project._cloudId || null,
       id: project.id,
       createdAt: project.createdAt || new Date().toISOString(),
       updatedAt: project.updatedAt || new Date().toISOString(),
@@ -271,12 +339,31 @@ window.TRStorage = (function () {
   // ==================== SUPABASE CLOUD OPERATIONS ====================
 
   async function saveProjectToCloud(project) {
+    if (!project) return { ok: false };
+    if (!canEditProject(project)) {
+      return { ok: false, forbidden: true, error: new Error('Você tem permissão apenas de visualização neste projeto.') };
+    }
+
     const sb = getClient();
-    if (!sb || !currentUser) return { ok: false, offline: true };
+    if (!sb) {
+      setSyncStatus('local');
+      return { ok: false, offline: true };
+    }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       enqueueUpsert(project.id);
       setSyncStatus('offline');
       return { ok: false, offline: true };
+    }
+
+    // Stamp creator ownership metadata locally for brand-new projects
+    if (!project._cloudId) {
+      if (currentUser) {
+        project._ownerId = project._ownerId ?? currentUser.id;
+        project._accessRole = project._ownerId ? 'owner' : 'public';
+      } else {
+        project._ownerId = null;
+        project._accessRole = 'public';
+      }
     }
 
     setSyncStatus('syncing');
@@ -292,6 +379,10 @@ window.TRStorage = (function () {
       return { ok: true, cloudId: data };
     } catch (err) {
       console.warn('Falha ao salvar projeto no Supabase (mantido localmente):', err);
+      if (/sem permiss[ãa]o/i.test(String(err?.message || ''))) {
+        setSyncStatus(currentUser ? 'synced' : 'local');
+        return { ok: false, forbidden: true, error: err };
+      }
       enqueueUpsert(project.id);
       setSyncStatus(navigator.onLine === false ? 'offline' : 'error', err.message || 'Erro de sincronização');
       return { ok: false, error: err };
@@ -299,7 +390,8 @@ window.TRStorage = (function () {
   }
 
   function scheduleCloudSave(project, delayMs = 650) {
-    if (!project || !project.id || !currentUser) return;
+    if (!project || !project.id || !canEditProject(project)) return;
+    if (!isCloudSdkReady()) return;
     if (saveTimers.has(project.id)) {
       clearTimeout(saveTimers.get(project.id));
     }
@@ -310,32 +402,43 @@ window.TRStorage = (function () {
     saveTimers.set(project.id, timer);
   }
 
-  async function deleteProjectFromCloud(projectId) {
+  async function deleteProjectFromCloud(project) {
+    const projectId = typeof project === 'string' ? project : project?.id;
+    const cloudId = typeof project === 'object' ? project?._cloudId || null : null;
+    if (!projectId) return { ok: false };
+    if (typeof project === 'object' && !canDeleteProject(project)) {
+      return { ok: false, forbidden: true, error: new Error('Apenas o proprietário pode excluir este projeto.') };
+    }
+
     const sb = getClient();
-    if (!sb || !currentUser || !projectId) return { ok: false, offline: true };
+    if (!sb) return { ok: false, offline: true };
     if (saveTimers.has(projectId)) {
       clearTimeout(saveTimers.get(projectId));
       saveTimers.delete(projectId);
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      enqueueDelete(projectId);
+      enqueueDelete(project);
       setSyncStatus('offline');
       return { ok: false, offline: true };
     }
 
     setSyncStatus('syncing');
     try {
-      const { error } = await sb
-        .from('tr_projects')
-        .delete()
-        .eq('client_id', projectId);
+      let query = sb.from('tr_projects').delete();
+      if (cloudId) {
+        query = query.eq('id', cloudId);
+      } else {
+        query = query.eq('client_id', projectId);
+        if (!currentUser) query = query.is('owner_id', null);
+      }
+      const { error } = await query;
       if (error) throw error;
       dequeueDelete(projectId);
       setSyncStatus('synced');
       return { ok: true };
     } catch (err) {
       console.warn('Falha ao excluir projeto no Supabase:', err);
-      enqueueDelete(projectId);
+      enqueueDelete(project);
       setSyncStatus(navigator.onLine === false ? 'offline' : 'error', err.message || 'Erro ao excluir');
       return { ok: false, error: err };
     }
@@ -343,22 +446,20 @@ window.TRStorage = (function () {
 
   async function fetchCloudProjects() {
     const sb = getClient();
-    if (!sb || !currentUser) return [];
+    if (!sb) return [];
+    // For authenticated users include tr_project_members to determine editor/viewer role;
+    // for anonymous users, tr_project_members is not accessible (RLS/grants) and only owner_id IS NULL projects are returned.
+    const selectClause = currentUser
+      ? '*, tr_items(*), tr_specs(*), tr_project_members(user_id, role)'
+      : '*, tr_items(*), tr_specs(*)';
     const { data, error } = await sb
       .from('tr_projects')
-      .select('*, tr_items(*), tr_specs(*)')
+      .select(selectClause)
       .order('updated_at', { ascending: false });
     if (error) throw error;
     return (data || []).map(mapCloudProjectToLocal);
   }
 
-  /**
-   * Synchronize local projects with Supabase:
-   * 1. Replay pending offline deletions
-   * 2. Fetch cloud projects
-   * 3. Merge by project.id keeping newest updatedAt
-   * 4. Upload local-only or newer local projects to Supabase
-   */
   async function syncAll(localProjects = []) {
     if (inFlightSync) return inFlightSync;
     inFlightSync = doSyncAll(localProjects).finally(() => {
@@ -369,55 +470,86 @@ window.TRStorage = (function () {
 
   async function doSyncAll(localProjects = []) {
     const sb = getClient();
-    if (!sb || !currentUser) {
+    const safeLocal = currentUser ? localProjects || [] : (localProjects || []).filter(p => !p._ownerId);
+    if (!sb) {
       setSyncStatus('local');
-      return { projects: localProjects, synced: false };
+      return { projects: safeLocal, synced: false };
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setSyncStatus('offline');
-      return { projects: localProjects, synced: false, offline: true };
+      return { projects: safeLocal, synced: false, offline: true };
     }
 
     setSyncStatus('syncing');
     try {
-      // 1. Process pending deletions
+      // 1. Replay pending offline deletions
       const pending = getPendingQueue();
-      for (const delId of [...pending.delete]) {
-        const { error: delErr } = await sb.from('tr_projects').delete().eq('client_id', delId);
+      for (const entry of [...pending.delete]) {
+        const delId = typeof entry === 'string' ? entry : entry.id;
+        const delCloudId = typeof entry === 'object' ? entry.cloudId : null;
+        let q = sb.from('tr_projects').delete();
+        if (delCloudId) q = q.eq('id', delCloudId);
+        else {
+          q = q.eq('client_id', delId);
+          if (!currentUser) q = q.is('owner_id', null);
+        }
+        const { error: delErr } = await q;
         if (!delErr) dequeueDelete(delId);
       }
 
-      // 2. Fetch remote projects
+      // 2. Fetch permitted cloud projects (owned + shared + unowned for auth; ONLY unowned for anon)
       const cloudProjects = await fetchCloudProjects();
-      const cloudMap = new Map(cloudProjects.map(p => [p.id, p]));
-      const localMap = new Map((localProjects || []).map(p => [p.id, p]));
-      const mergedMap = new Map();
+      const cloudByKey = new Map();
+      cloudProjects.forEach(p => {
+        cloudByKey.set(p._cloudId || p.id, p);
+      });
+
+      const localByCloudId = new Map();
+      const localById = new Map();
+      safeLocal.forEach(p => {
+        if (p._cloudId) localByCloudId.set(p._cloudId, p);
+        localById.set(p.id, p);
+      });
+
+      const merged = [];
+      const seenLocalIds = new Set();
       const toUpload = [];
 
-      // Merge cloud + local
-      for (const [id, cloudProj] of cloudMap.entries()) {
-        const localProj = localMap.get(id);
-        if (!localProj) {
-          mergedMap.set(id, cloudProj);
+      // Merge cloud projects (cloud is authoritative for access roles & ownership!)
+      for (const cloudProj of cloudProjects) {
+        const localProj = (cloudProj._cloudId && localByCloudId.get(cloudProj._cloudId)) || localById.get(cloudProj.id);
+        if (localProj) seenLocalIds.add(localProj.id);
+
+        if (!localProj || cloudProj._accessRole === 'viewer') {
+          merged.push(cloudProj);
         } else {
           const cloudTime = Date.parse(cloudProj.updatedAt || 0) || 0;
           const localTime = Date.parse(localProj.updatedAt || 0) || 0;
-          if (localTime > cloudTime + 1000) {
-            mergedMap.set(id, localProj);
-            toUpload.push(localProj);
+          if (localTime > cloudTime + 1500 && canEditProject(cloudProj)) {
+            const updatedLocal = {
+              ...localProj,
+              _cloudId: cloudProj._cloudId,
+              _ownerId: cloudProj._ownerId,
+              _accessRole: cloudProj._accessRole
+            };
+            merged.push(updatedLocal);
+            toUpload.push(updatedLocal);
           } else {
-            mergedMap.set(id, cloudProj);
+            merged.push(cloudProj);
           }
         }
       }
 
-      // Include local-only projects and push them to cloud
-      const deletedSet = new Set(getPendingQueue().delete);
-      for (const [id, localProj] of localMap.entries()) {
-        if (!mergedMap.has(id) && !deletedSet.has(id)) {
-          mergedMap.set(id, localProj);
-          toUpload.push(localProj);
-        }
+      // Include purely local unsynced projects (e.g. created offline) and upload them
+      const deletedIds = new Set(getPendingQueue().delete.map(e => (typeof e === 'string' ? e : e.id)));
+      for (const localProj of safeLocal) {
+        if (seenLocalIds.has(localProj.id) || deletedIds.has(localProj.id)) continue;
+        // Skip projects that previously had a _cloudId but disappeared from cloud (deleted or permission revoked!)
+        if (localProj._cloudId) continue;
+        // Never upload owned projects from another user
+        if (localProj._ownerId && (!currentUser || localProj._ownerId !== currentUser.id)) continue;
+        merged.push(localProj);
+        toUpload.push(localProj);
       }
 
       let uploadedCount = 0;
@@ -426,9 +558,7 @@ window.TRStorage = (function () {
         if (res.ok) uploadedCount++;
       }
 
-      const merged = Array.from(mergedMap.values()).sort(
-        (a, b) => (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0)
-      );
+      merged.sort((a, b) => (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0));
 
       setSyncStatus('synced');
       return {
@@ -440,8 +570,53 @@ window.TRStorage = (function () {
     } catch (err) {
       console.warn('Falha na sincronização com Supabase (usando cache local):', err);
       setSyncStatus(navigator.onLine === false ? 'offline' : 'error', err.message || 'Falha na sincronização');
-      return { projects: localProjects, synced: false, error: err };
+      return { projects: safeLocal, synced: false, error: err };
     }
+  }
+
+  // ==================== PERMISSIONS & OWNERSHIP MANAGEMENT ====================
+
+  async function getProjectPermissions(cloudId) {
+    const sb = getClient();
+    if (!sb || !cloudId) throw new Error('Projeto ainda não sincronizado com o banco de dados.');
+    const { data, error } = await sb.rpc('get_project_permissions', { p_project_id: cloudId });
+    if (error) throw error;
+    return data;
+  }
+
+  async function setProjectMember(cloudId, email, role) {
+    const sb = getClient();
+    if (!sb || !currentUser) throw new Error('É necessário estar autenticado para gerenciar permissões.');
+    if (!cloudId) throw new Error('Salve o projeto na nuvem antes de gerenciar permissões.');
+    const { data, error } = await sb.rpc('set_project_member', {
+      p_project_id: cloudId,
+      p_email: String(email || '').trim(),
+      p_role: role
+    });
+    if (error) throw error;
+    return data;
+  }
+
+  async function removeProjectMember(cloudId, userId) {
+    const sb = getClient();
+    if (!sb || !currentUser) throw new Error('É necessário estar autenticado para remover permissões.');
+    const { data, error } = await sb.rpc('remove_project_member', {
+      p_project_id: cloudId,
+      p_user_id: userId
+    });
+    if (error) throw error;
+    return data;
+  }
+
+  async function transferProjectOwnership(cloudId, newOwnerEmail) {
+    const sb = getClient();
+    if (!sb || !currentUser) throw new Error('É necessário estar autenticado para transferir a propriedade.');
+    const { data, error } = await sb.rpc('transfer_project_ownership', {
+      p_project_id: cloudId,
+      p_new_owner_email: String(newOwnerEmail || '').trim()
+    });
+    if (error) throw error;
+    return data;
   }
 
   // ==================== AUTHENTICATION ====================
@@ -484,17 +659,15 @@ window.TRStorage = (function () {
       });
 
       window.addEventListener('online', () => {
-        if (currentUser) {
-          authListeners.forEach(fn => {
-            try {
-              fn('ONLINE_RECONNECT', currentUser);
-            } catch (_) {}
-          });
-        }
+        authListeners.forEach(fn => {
+          try {
+            fn('ONLINE_RECONNECT', currentUser);
+          } catch (_) {}
+        });
       });
 
       window.addEventListener('offline', () => {
-        if (currentUser) setSyncStatus('offline');
+        setSyncStatus('offline');
       });
 
       return currentUser;
@@ -540,13 +713,20 @@ window.TRStorage = (function () {
       await sb.auth.signOut();
     }
     currentUser = null;
+    const remaining = clearOwnedLocalProjects();
     setSyncStatus('local');
+    return remaining;
   }
 
   return {
     SUPABASE_URL,
     isCloudSdkReady,
     getUser,
+    getProjectRole,
+    canEditProject,
+    canDeleteProject,
+    canManagePermissions,
+    getRoleLabel,
     getSyncState,
     onStatusChange,
     onAuthChange,
@@ -556,9 +736,14 @@ window.TRStorage = (function () {
     signOut,
     loadLocalProjects,
     saveLocalProjects,
+    clearOwnedLocalProjects,
     saveProjectToCloud,
     scheduleCloudSave,
     deleteProjectFromCloud,
-    syncAll
+    syncAll,
+    getProjectPermissions,
+    setProjectMember,
+    removeProjectMember,
+    transferProjectOwnership
   };
 })();

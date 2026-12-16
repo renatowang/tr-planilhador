@@ -60,10 +60,10 @@
         <div class="auth-gate-divider"><span>ou</span></div>
 
         <button type="button" class="btn btn-secondary auth-gate-local-btn" id="btnGateContinueLocal">
-          Continuar sem login (Modo Local / Offline)
+          Continuar sem login (Acesso a projetos sem proprietário)
         </button>
         <p class="auth-gate-footnote">
-          No modo local, seus projetos ficam salvos apenas neste navegador e podem ser sincronizados na nuvem depois.
+          Sem login você acessa todos os projetos sem proprietário (públicos ou locais). Projetos com proprietário exigem login e permissão.
         </p>
       </div>
     </main>
@@ -94,7 +94,8 @@
         <div class="doc-pill" id="activeDocPill" hidden>
           <span class="doc-pill-format" id="docFormatBadge">DOCX</span>
           <input type="text" class="doc-pill-title-input" id="docTitleInput" value="Termo de Referência" aria-label="Nome do projeto" title="Clique para editar o nome do projeto" />
-          <svg class="doc-pill-edit-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          <svg class="doc-pill-edit-icon" id="docTitleEditIcon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          <span class="role-badge role-public" id="docRoleBadge" hidden>Sem proprietário</span>
         </div>
       </div>
 
@@ -116,6 +117,11 @@
           <span class="cloud-dot" aria-hidden="true"></span>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
           <span class="hide-sm" id="cloudBtnLabel">Local</span>
+        </button>
+
+        <button class="btn btn-secondary btn-sm" id="btnProjectPermissions" hidden title="Gerenciar proprietário e permissões do projeto">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span class="hide-sm">Permissões</span>
         </button>
 
         <button class="btn btn-secondary btn-sm" id="btnNewImport" hidden>
@@ -280,6 +286,15 @@
 
     <!-- MAIN WORKSPACE VIEW -->
     <main id="workspaceView" class="workspace-view" hidden>
+      <!-- Read-only Banner for Viewers -->
+      <section class="readonly-banner" id="readOnlyBanner" hidden>
+        <div class="readonly-banner-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          <span><strong>Modo somente visualização:</strong> você pode consultar e exportar este projeto, mas apenas o <strong>Proprietário</strong> ou <strong>Editores</strong> podem fazer alterações.</span>
+        </div>
+        <button class="btn btn-secondary btn-xs" id="btnReadOnlyViewPerms">Ver Permissões</button>
+      </section>
+
       <!-- Metadata Accordion Strip -->
       <section class="meta-bar" id="metaBar">
         <div class="meta-summary-row">
@@ -785,6 +800,69 @@
         <div class="modal-actions">
           <button class="btn btn-ghost" id="btnClearAiConfig">Remover Chave</button>
           <button class="btn btn-primary" id="btnSaveAiConfig">Salvar Configuração</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: PERMISSÕES E PROPRIEDADE DO PROJETO -->
+  <div class="modal-backdrop" id="permissionsModal" hidden>
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>Permissões e Propriedade do Projeto</h3>
+        <button class="modal-close" data-close-modal="permissionsModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="perm-summary-card">
+          <div class="perm-summary-row">
+            <div>
+              <div class="meta-label">Projeto</div>
+              <strong id="permProjectTitle">—</strong>
+            </div>
+            <span class="role-badge role-public" id="permMyRoleBadge">Sem proprietário</span>
+          </div>
+          <div class="perm-summary-row">
+            <span class="meta-label">Proprietário</span>
+            <strong id="permOwnerEmail">—</strong>
+          </div>
+        </div>
+
+        <div id="permFeedback" class="cloud-feedback" hidden></div>
+
+        <div id="permUnownedNotice" class="perm-notice-box" hidden>
+          Este projeto não possui proprietário definido — qualquer pessoa (mesmo sem login) pode acessá-lo. Projetos criados enquanto você está logado têm você automaticamente como primeiro proprietário e ficam protegidos por permissão.
+        </div>
+
+        <div id="permAddSection" class="perm-section" hidden>
+          <h4>Adicionar ou alterar permissão de usuário</h4>
+          <form id="permAddForm" class="perm-inline-form" novalidate>
+            <input type="email" id="permAddEmail" class="input-sm" placeholder="E-mail do usuário cadastrado (ex.: maria@empresa.com)" required />
+            <select id="permAddRole" class="select-sm">
+              <option value="editor">Pode alterar (Editor)</option>
+              <option value="viewer">Somente visualizar (Visualizador)</option>
+            </select>
+            <button type="submit" class="btn btn-primary btn-sm" id="btnPermAddMember">Salvar Permissão</button>
+          </form>
+        </div>
+
+        <div id="permMembersSection" class="perm-section" hidden>
+          <div class="card-header-inline">
+            <h4>Usuários com acesso</h4>
+            <span class="badge-muted" id="permMembersCount">0 usuários</span>
+          </div>
+          <div id="permMembersList" class="perm-members-list"></div>
+        </div>
+
+        <div id="permTransferSection" class="perm-section perm-transfer-box" hidden>
+          <h4>Repassar Propriedade do Projeto</h4>
+          <p class="card-desc" style="margin-bottom:10px">
+            Transfira a propriedade para outro usuário cadastrado no TRSheet. Ele passará a ser o novo <strong>Proprietário</strong> e você continuará com permissão de <strong>Editor</strong>.
+          </p>
+          <form id="permTransferForm" class="perm-inline-form" novalidate>
+            <input type="email" id="permTransferEmail" list="permTransferSuggestions" class="input-sm" placeholder="E-mail do novo proprietário..." required />
+            <datalist id="permTransferSuggestions"></datalist>
+            <button type="submit" class="btn btn-secondary btn-sm" id="btnPermTransferOwner">Repassar Propriedade</button>
+          </form>
         </div>
       </div>
     </div>

@@ -52,7 +52,9 @@
     renameModalMode: 'rename',
     renameTargetId: null,
     projectSearchLanding: '',
-    projectSearchDrawer: ''
+    projectSearchDrawer: '',
+    permModalProjectId: null,
+    permModalData: null
   };
 
   // ==================== INITIALIZATION ====================
@@ -132,12 +134,55 @@
     }
   }
 
+  function getProjectRole(project) {
+    if (window.TRStorage && typeof window.TRStorage.getProjectRole === 'function') {
+      return window.TRStorage.getProjectRole(project);
+    }
+    return 'public';
+  }
+
+  function canEditProject(project) {
+    if (window.TRStorage && typeof window.TRStorage.canEditProject === 'function') {
+      return window.TRStorage.canEditProject(project);
+    }
+    return true;
+  }
+
+  function canDeleteProject(project) {
+    if (window.TRStorage && typeof window.TRStorage.canDeleteProject === 'function') {
+      return window.TRStorage.canDeleteProject(project);
+    }
+    return true;
+  }
+
+  function canEditActive(notify = false) {
+    const ok = canEditProject(getActiveProject());
+    if (!ok && notify) {
+      toast('Modo somente visualização: você não tem permissão para alterar este projeto.', 'error');
+    }
+    return ok;
+  }
+
+  function getRoleLabel(role) {
+    if (window.TRStorage && typeof window.TRStorage.getRoleLabel === 'function') {
+      return window.TRStorage.getRoleLabel(role);
+    }
+    if (role === 'owner') return 'Proprietário';
+    if (role === 'editor') return 'Editor';
+    if (role === 'viewer') return 'Somente visualização';
+    return 'Sem proprietário';
+  }
+
+  function roleBadgeHtml(role) {
+    return `<span class="role-badge role-${esc(role)}">${esc(getRoleLabel(role))}</span>`;
+  }
+
   function persistProjects(options = {}) {
     if (window.TRStorage) {
       window.TRStorage.saveLocalProjects(state.projects, state.activeId);
-      if (!options.skipCloud && window.TRStorage.getUser()) {
+      if (!options.skipCloud && window.TRStorage.isCloudSdkReady()) {
         const target = options.project || getActiveProject();
-        if (target) {
+        if (target && canEditProject(target)) {
           if (options.immediate) {
             window.TRStorage.saveProjectToCloud(target);
           } else {
@@ -172,10 +217,14 @@
 
     window.TRStorage.onAuthChange(async (event, user) => {
       updateCloudUi();
-      if (user && (event === 'SIGNED_IN' || event === 'ONLINE_RECONNECT')) {
+      if (event === 'ONLINE_RECONNECT') {
+        await runCloudSync({ silent: true });
+        return;
+      }
+      if (user && event === 'SIGNED_IN') {
         setLocalModeBypassed(false);
         const wasOnGate = !document.getElementById('authGateView').hidden;
-        await runCloudSync({ silent: event === 'ONLINE_RECONNECT' });
+        await runCloudSync({ silent: false });
         if (wasOnGate) {
           enterApp({ preferLanding: !state.activeId || state.projects.length > 1 });
         }
@@ -188,13 +237,16 @@
       setLocalModeBypassed(false);
       await runCloudSync({ silent: true });
       enterApp();
-    } else if (!isLocalModeBypassed()) {
+    } else if (isLocalModeBypassed()) {
+      await runCloudSync({ silent: true });
+      enterApp();
+    } else {
       showAuthGate();
     }
   }
 
   async function runCloudSync({ silent = false } = {}) {
-    if (!window.TRStorage || !window.TRStorage.getUser()) return;
+    if (!window.TRStorage || !window.TRStorage.isCloudSdkReady()) return;
     const res = await window.TRStorage.syncAll(state.projects);
     if (res.synced) {
       state.projects = res.projects;
@@ -212,7 +264,7 @@
         renderHistoryDrawer();
       }
       if (!silent) {
-        const extra = res.uploadedCount ? ` (${res.uploadedCount} enviados da memória local)` : '';
+        const extra = res.uploadedCount ? ` (${res.uploadedCount} enviados)` : '';
         toast(`Sincronizado com Supabase: ${state.projects.length} projeto(s)${extra}.`, 'success');
       }
     } else if (!silent && res.offline) {
@@ -237,8 +289,11 @@
     btn.classList.add(`status-${info.status}`);
 
     if (!info.user) {
-      if (lbl) lbl.textContent = 'Local';
-      btn.title = 'Modo Local (offline) — clique para conectar ao banco Supabase';
+      if (lbl) lbl.textContent = info.status === 'synced' ? 'Sem login' : 'Local';
+      btn.title =
+        info.status === 'synced'
+          ? 'Sem login — acessando projetos sem proprietário no Supabase. Clique para entrar.'
+          : 'Modo Local (offline) — clique para entrar com sua conta Supabase';
       if (loggedOut) loggedOut.hidden = false;
       if (loggedIn) loggedIn.hidden = true;
       return;
@@ -354,6 +409,7 @@
   }
 
   function undo() {
+    if (!canEditActive(true)) return;
     if (!state.undoStack.length) return;
     const proj = getActiveProject();
     if (!proj) return;
@@ -364,6 +420,7 @@
   }
 
   function redo() {
+    if (!canEditActive(true)) return;
     if (!state.redoStack.length) return;
     const proj = getActiveProject();
     if (!proj) return;
@@ -473,6 +530,12 @@
   }
 
   function addAndOpenProject(project) {
+    // Stamp initial ownership metadata: creator is first owner when logged in, else unowned (public)
+    const user = window.TRStorage ? window.TRStorage.getUser() : null;
+    if (project._ownerId === undefined) {
+      project._ownerId = user ? user.id : null;
+      project._accessRole = user ? 'owner' : 'public';
+    }
     // Remove duplicate ID if re-importing same project
     state.projects = state.projects.filter(p => p.id !== project.id);
     state.projects.unshift(project);
@@ -502,6 +565,14 @@
     const trimmed = String(newTitle || '').trim();
     const proj = state.projects.find(p => p.id === projectId);
     if (!proj) return false;
+    if (!canEditProject(proj)) {
+      toast('Somente o proprietário ou editores podem renomear este projeto.', 'error');
+      if (proj.id === state.activeId) {
+        const titleInput = document.getElementById('docTitleInput');
+        if (titleInput) titleInput.value = proj.metadata?.titulo || proj.sourceName;
+      }
+      return false;
+    }
     if (!trimmed) {
       toast('O nome do projeto não pode ficar vazio.', 'error');
       // Restore displayed input value if active
@@ -578,13 +649,18 @@
   }
 
   function deleteProjectById(id) {
+    const target = state.projects.find(p => p.id === id);
+    if (target && !canDeleteProject(target)) {
+      toast('Apenas o proprietário pode excluir este projeto.', 'error');
+      return;
+    }
     state.projects = state.projects.filter(p => p.id !== id);
     if (state.activeId === id) {
       state.activeId = state.projects[0]?.id || null;
     }
     persistProjects({ skipCloud: true });
-    if (window.TRStorage && window.TRStorage.getUser()) {
-      window.TRStorage.deleteProjectFromCloud(id);
+    if (window.TRStorage && window.TRStorage.isCloudSdkReady()) {
+      window.TRStorage.deleteProjectFromCloud(target || id);
     }
     renderProjectSelector();
     renderLandingProjects();
@@ -596,6 +672,156 @@
       else showLanding();
     }
     toast('Projeto removido.', 'info');
+  }
+
+  // ==================== PERMISSIONS & OWNERSHIP MODAL ====================
+
+  function showPermFeedback(message, type = 'info') {
+    const el = document.getElementById('permFeedback');
+    if (!el) return;
+    if (!message) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'cloud-feedback';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = message;
+    el.className = `cloud-feedback ${type}`;
+  }
+
+  async function openPermissionsModal(projectId) {
+    const proj = state.projects.find(p => p.id === (projectId || state.activeId));
+    if (!proj) return;
+
+    state.permModalProjectId = proj.id;
+    state.permModalData = null;
+    showPermFeedback('');
+
+    const modal = document.getElementById('permissionsModal');
+    const titleEl = document.getElementById('permProjectTitle');
+    const roleBadge = document.getElementById('permMyRoleBadge');
+    const ownerEl = document.getElementById('permOwnerEmail');
+    const unownedNotice = document.getElementById('permUnownedNotice');
+    const addSec = document.getElementById('permAddSection');
+    const membersSec = document.getElementById('permMembersSection');
+    const transferSec = document.getElementById('permTransferSection');
+
+    const role = getProjectRole(proj);
+    if (titleEl) titleEl.textContent = proj.metadata?.titulo || proj.sourceName || 'Projeto';
+    if (roleBadge) {
+      roleBadge.textContent = getRoleLabel(role);
+      roleBadge.className = `role-badge role-${role}`;
+    }
+    if (ownerEl) ownerEl.textContent = role === 'public' ? 'Sem proprietário (acesso livre)' : 'Carregando...';
+    unownedNotice.hidden = role !== 'public';
+    addSec.hidden = true;
+    membersSec.hidden = true;
+    transferSec.hidden = true;
+
+    modal.hidden = false;
+
+    if (role === 'public') {
+      return;
+    }
+
+    if (!window.TRStorage || !window.TRStorage.getUser()) {
+      if (ownerEl) ownerEl.textContent = 'Faça login para visualizar permissões';
+      showPermFeedback('Conecte-se à sua conta Supabase para gerenciar permissões.', 'error');
+      return;
+    }
+
+    try {
+      // Ensure brand-new project is saved on Supabase before querying permissions
+      if (!proj._cloudId) {
+        const saved = await window.TRStorage.saveProjectToCloud(proj);
+        if (!saved.ok || !proj._cloudId) {
+          throw new Error('Não foi possível sincronizar o projeto com o Supabase agora.');
+        }
+        persistProjects({ skipCloud: true });
+      }
+      const data = await window.TRStorage.getProjectPermissions(proj._cloudId);
+      state.permModalData = data;
+      renderPermissionsModalData(proj, data);
+    } catch (err) {
+      if (ownerEl) ownerEl.textContent = '—';
+      showPermFeedback(err.message || 'Erro ao carregar permissões do projeto.', 'error');
+    }
+  }
+
+  function renderPermissionsModalData(proj, data) {
+    const roleBadge = document.getElementById('permMyRoleBadge');
+    const ownerEl = document.getElementById('permOwnerEmail');
+    const unownedNotice = document.getElementById('permUnownedNotice');
+    const addSec = document.getElementById('permAddSection');
+    const membersSec = document.getElementById('permMembersSection');
+    const transferSec = document.getElementById('permTransferSection');
+    const membersList = document.getElementById('permMembersList');
+    const membersCount = document.getElementById('permMembersCount');
+    const transferSuggestions = document.getElementById('permTransferSuggestions');
+
+    const myRole = data?.my_role || getProjectRole(proj);
+    proj._accessRole = myRole;
+    proj._ownerId = data?.owner?.user_id || null;
+
+    if (roleBadge) {
+      roleBadge.textContent = getRoleLabel(myRole);
+      roleBadge.className = `role-badge role-${myRole}`;
+    }
+
+    const isOwner = myRole === 'owner';
+    const isUnowned = !data?.owner;
+    if (ownerEl) {
+      ownerEl.textContent = isUnowned
+        ? 'Sem proprietário (acesso livre sem login)'
+        : `${data.owner.email}${isOwner ? ' (você)' : ''}`;
+    }
+
+    unownedNotice.hidden = !isUnowned;
+    addSec.hidden = !isOwner;
+    transferSec.hidden = !isOwner;
+    membersSec.hidden = isUnowned;
+
+    const members = Array.isArray(data?.members) ? data.members : [];
+    const currentUid = window.TRStorage?.getUser()?.id || null;
+    if (membersCount) {
+      membersCount.textContent = `${members.length} ${members.length === 1 ? 'usuário' : 'usuários'}`;
+    }
+
+    if (transferSuggestions) {
+      transferSuggestions.innerHTML = members
+        .map(m => `<option value="${esc(m.email)}"></option>`)
+        .join('');
+    }
+
+    if (!members.length) {
+      membersList.innerHTML = `<div class="manual-preview-empty">Nenhum outro usuário tem permissão neste projeto ainda.</div>`;
+    } else {
+      membersList.innerHTML = members
+        .map(m => {
+          const isSelf = currentUid && m.user_id === currentUid;
+          const controlsHtml = isOwner
+            ? `<select class="select-xs" data-perm-change-role="${esc(m.email)}" title="Alterar nível de permissão">
+                <option value="editor" ${m.role === 'editor' ? 'selected' : ''}>Pode alterar (Editor)</option>
+                <option value="viewer" ${m.role === 'viewer' ? 'selected' : ''}>Somente visualizar</option>
+              </select>
+              <button class="icon-btn danger" data-perm-remove-user="${esc(m.user_id)}" title="Revogar acesso">✕</button>`
+            : `${roleBadgeHtml(m.role)}${isSelf ? `<button class="btn btn-ghost btn-xs" data-perm-remove-user="${esc(m.user_id)}" title="Sair deste projeto compartilhado">Sair</button>` : ''}`;
+
+          return `<div class="perm-member-row">
+            <span class="perm-member-email">${esc(m.email)}${isSelf ? ' (você)' : ''}</span>
+            <div class="perm-member-controls">${controlsHtml}</div>
+          </div>`;
+        })
+        .join('');
+    }
+
+    // Keep workspace & lists in sync if role changed
+    renderProjectSelector();
+    renderLandingProjects();
+    if (!document.getElementById('workspaceView').hidden && proj.id === state.activeId) {
+      applyWorkspacePermissions(proj);
+    }
   }
 
   function loadSampleById(sampleId) {
@@ -646,6 +872,7 @@
     document.getElementById('landingView').hidden = false;
     document.getElementById('workspaceView').hidden = true;
     document.getElementById('activeDocPill').hidden = true;
+    document.getElementById('btnProjectPermissions').hidden = true;
     document.getElementById('btnNewImport').hidden = true;
     document.getElementById('exportGroup').hidden = true;
     document.getElementById('btnUndo').hidden = true;
@@ -658,6 +885,7 @@
     document.getElementById('landingView').hidden = true;
     document.getElementById('workspaceView').hidden = false;
     document.getElementById('activeDocPill').hidden = false;
+    document.getElementById('btnProjectPermissions').hidden = false;
     document.getElementById('btnNewImport').hidden = false;
     document.getElementById('exportGroup').hidden = false;
     document.getElementById('btnUndo').hidden = false;
@@ -771,6 +999,9 @@
         const isActive = p.id === state.activeId;
         const title = p.metadata?.titulo || p.sourceName || 'Projeto sem nome';
         const date = p.updatedAt ? new Date(p.updatedAt).toLocaleString('pt-BR') : '';
+        const role = getProjectRole(p);
+        const allowEdit = canEditProject(p);
+        const allowDelete = canDeleteProject(p);
         const storageBadge = p._cloudId
           ? `<span class="history-storage-pill cloud">☁ Nuvem</span>`
           : `<span class="history-storage-pill">Local</span>`;
@@ -779,13 +1010,15 @@
           <div class="project-card-top">
             <div class="project-card-name" data-open-project="${esc(p.id)}">${esc(title)}</div>
             <div class="project-card-actions">
-              <button class="icon-btn" data-rename-project="${esc(p.id)}" title="Renomear projeto">✎</button>
-              <button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>
+              <button class="icon-btn" data-perms-project="${esc(p.id)}" title="Proprietário e permissões">👥</button>
+              ${allowEdit ? `<button class="icon-btn" data-rename-project="${esc(p.id)}" title="Renomear projeto">✎</button>` : ''}
+              ${allowDelete ? `<button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>` : ''}
             </div>
           </div>
           <div class="project-card-meta">
             <span class="doc-pill-format">${esc(p.sourceFormat || 'TR')}</span>
             <span>${(p.items || []).length} itens • ${(p.specs || []).length} specs</span>
+            ${roleBadgeHtml(role)}
             ${storageBadge}
           </div>
           <div class="project-card-footer">
@@ -795,6 +1028,61 @@
         </div>`;
       })
       .join('');
+  }
+
+  function applyWorkspacePermissions(project) {
+    if (!project) return;
+    const role = getProjectRole(project);
+    const editable = canEditProject(project);
+    const ws = document.getElementById('workspaceView');
+    if (ws) ws.classList.toggle('workspace-readonly', !editable);
+
+    const banner = document.getElementById('readOnlyBanner');
+    if (banner) banner.hidden = editable;
+
+    const roleBadge = document.getElementById('docRoleBadge');
+    if (roleBadge) {
+      roleBadge.hidden = false;
+      roleBadge.textContent = role === 'viewer' ? 'Visualização' : getRoleLabel(role);
+      roleBadge.className = `role-badge role-${role}`;
+    }
+
+    const titleInput = document.getElementById('docTitleInput');
+    if (titleInput) titleInput.disabled = !editable;
+    const editIcon = document.getElementById('docTitleEditIcon');
+    if (editIcon) editIcon.style.display = editable ? '' : 'none';
+
+    const btnUndo = document.getElementById('btnUndo');
+    const btnRedo = document.getElementById('btnRedo');
+    if (btnUndo) btnUndo.hidden = !editable;
+    if (btnRedo) btnRedo.hidden = !editable;
+
+    document.querySelectorAll('#metaBar input, #metaBar textarea').forEach(el => {
+      el.disabled = !editable;
+    });
+
+    [
+      'btnBulkAttend',
+      'btnOpenManualTab',
+      'btnAddSpec',
+      'btnAddItem',
+      'btnResetSectionsDefault',
+      'wsManualTargetItem',
+      'wsManualCrit',
+      'wsManualNewItemName',
+      'wsManualTextarea',
+      'wsManualStripBullets',
+      'btnWsClearManual'
+    ].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = !editable;
+    });
+
+    const btnAddManual = document.getElementById('btnWsAddManualSpecs');
+    if (btnAddManual && !editable) btnAddManual.disabled = true;
+
+    const btnAddSel = document.getElementById('btnAddSelection');
+    if (btnAddSel && !editable) btnAddSel.disabled = true;
   }
 
   function renderWorkspace() {
@@ -830,6 +1118,8 @@
     if (state.activeTab === 'sections') renderSectionsView();
     if (state.activeTab === 'split') renderSplitView();
     if (state.activeTab === 'summary') renderSummaryView();
+
+    applyWorkspacePermissions(project);
   }
 
   function renderKpis(project) {
@@ -910,6 +1200,8 @@
     }
 
     const typeEntries = Object.entries(window.TRParser.SECTION_META);
+    const editable = canEditProject(project);
+    const disAttr = editable ? '' : 'disabled';
 
     listEl.innerHTML = sections
       .map(sec => {
@@ -930,11 +1222,11 @@
           </div>
           <div class="section-card-controls">
             <label class="section-toggle-label ${sec.included ? 'active' : ''}">
-              <input type="checkbox" data-toggle-section="${esc(sec.id)}" ${sec.included ? 'checked' : ''} />
+              <input type="checkbox" data-toggle-section="${esc(sec.id)}" ${sec.included ? 'checked' : ''} ${disAttr} />
               <span>${sec.included ? 'Extraída na planilha' : 'Ignorada'}</span>
             </label>
             <div style="display:flex;gap:6px;align-items:center">
-              <select class="select-xs" data-reclassify-section="${esc(sec.id)}" title="Alterar classificação da seção">
+              <select class="select-xs" data-reclassify-section="${esc(sec.id)}" title="Alterar classificação da seção" ${disAttr}>
                 ${typeEntries.map(([k, m]) => `<option value="${k}" ${sec.type === k ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}
               </select>
               <button class="btn btn-ghost btn-xs" data-goto-section-line="${sec.startLine}" title="Ver no documento">Ver ↗</button>
@@ -946,6 +1238,7 @@
   }
 
   function reprocessWithSections(updatedSections) {
+    if (!canEditActive(true)) return;
     const p = getActiveProject();
     if (!p) return;
     pushUndoSnapshot();
@@ -1146,6 +1439,7 @@
   }
 
   function addManualSpecsToActiveProject() {
+    if (!canEditActive(true)) return;
     const p = getActiveProject();
     if (!p) return;
 
@@ -1307,6 +1601,9 @@
       return;
     }
 
+    const editable = canEditProject(project);
+    const disAttr = editable ? '' : 'disabled';
+
     tbody.innerHTML = filtered
       .map((sp, idx) => {
         const critClass = critCssClass(sp.criticidade);
@@ -1325,29 +1622,29 @@
             ${multiSectionSpecs ? `<span class="section-origin-tag">${esc(sp.sectionTitle || 'TR')}</span>` : ''}
           </td>
           <td>
-            <input class="cell-input" data-spec-field="parametro" value="${esc(sp.parametro)}" />
+            <input class="cell-input" data-spec-field="parametro" value="${esc(sp.parametro)}" ${disAttr} />
           </td>
           <td>
-            <textarea class="cell-textarea" data-spec-field="especificacao" rows="2">${esc(sp.especificacao)}</textarea>
+            <textarea class="cell-textarea" data-spec-field="especificacao" rows="2" ${disAttr}>${esc(sp.especificacao)}</textarea>
           </td>
           <td>
-            <select class="pill-select ${critClass}" data-spec-field="criticidade">
+            <select class="pill-select ${critClass}" data-spec-field="criticidade" ${disAttr}>
               ${CRITICALITIES.map(c => `<option value="${c}" ${sp.criticidade === c ? 'selected' : ''}>${c}</option>`).join('')}
             </select>
           </td>
           <td>${metricsHtml}</td>
           <td>${normsHtml}</td>
           <td>
-            <select class="pill-select ${compClass}" data-spec-field="conformidade">
+            <select class="pill-select ${compClass}" data-spec-field="conformidade" ${disAttr}>
               ${COMPLIANCES.map(c => `<option value="${c}" ${sp.conformidade === c ? 'selected' : ''}>${c}</option>`).join('')}
             </select>
           </td>
           <td>
-            <input class="cell-input" data-spec-field="observacao" value="${esc(sp.observacao)}" placeholder="Marca / evidência..." />
+            <input class="cell-input" data-spec-field="observacao" value="${esc(sp.observacao)}" placeholder="Marca / evidência..." ${disAttr} />
           </td>
           <td class="col-act">
             ${sp.sourceLine ? `<button class="icon-btn" data-goto-line="${sp.sourceLine}" title="Ver linha ${sp.sourceLine} no TR">↗</button>` : ''}
-            <button class="icon-btn danger" data-delete-spec="${esc(sp.id)}" title="Remover especificação">✕</button>
+            ${editable ? `<button class="icon-btn danger" data-delete-spec="${esc(sp.id)}" title="Remover especificação">✕</button>` : ''}
           </td>
         </tr>`;
       })
@@ -1375,40 +1672,42 @@
       return;
     }
 
+    const editable = canEditProject(project);
+    const disAttr = editable ? '' : 'disabled';
+
     tbody.innerHTML = filtered
       .map(it => {
         const specCount = project.specs.filter(s => s.itemId === it.id || s.itemRef === `Item ${it.item}`).length;
         const statusClass = compCssClass(it.status);
 
         return `<tr data-item-id="${esc(it.id)}">
-          <td><input class="cell-input cell-num" data-item-field="lote" value="${esc(it.lote)}" /></td>
-          <td><input class="cell-input cell-num" data-item-field="item" value="${esc(it.item)}" /></td>
-          <td><input class="cell-input mono" data-item-field="catmat" value="${esc(it.catmat)}" placeholder="—" /></td>
-          <td><textarea class="cell-textarea" data-item-field="descricao" rows="2">${esc(it.descricao)}</textarea></td>
+          <td><input class="cell-input cell-num" data-item-field="lote" value="${esc(it.lote)}" ${disAttr} /></td>
+          <td><input class="cell-input cell-num" data-item-field="item" value="${esc(it.item)}" ${disAttr} /></td>
+          <td><input class="cell-input mono" data-item-field="catmat" value="${esc(it.catmat)}" placeholder="—" ${disAttr} /></td>
+          <td><textarea class="cell-textarea" data-item-field="descricao" rows="2" ${disAttr}>${esc(it.descricao)}</textarea></td>
           <td>
-            <select class="cell-select" data-item-field="categoria">
+            <select class="cell-select" data-item-field="categoria" ${disAttr}>
               ${CATEGORIES.map(c => `<option value="${c}" ${it.categoria === c ? 'selected' : ''}>${c}</option>`).join('')}
             </select>
           </td>
-          <td><input class="cell-input" data-item-field="unidade" value="${esc(it.unidade)}" /></td>
-          <td><input class="cell-input cell-num" type="number" min="0" step="any" data-item-field="quantidade" value="${it.quantidade}" /></td>
-          <td><input class="cell-input cell-num" type="number" min="0" step="0.01" data-item-field="valorUnitario" value="${it.valorUnitario}" /></td>
+          <td><input class="cell-input" data-item-field="unidade" value="${esc(it.unidade)}" ${disAttr} /></td>
+          <td><input class="cell-input cell-num" type="number" min="0" step="any" data-item-field="quantidade" value="${it.quantidade}" ${disAttr} /></td>
+          <td><input class="cell-input cell-num" type="number" min="0" step="0.01" data-item-field="valorUnitario" value="${it.valorUnitario}" ${disAttr} /></td>
           <td class="cell-num mono" style="padding-top:10px;font-weight:600">${formatBrl(it.valorTotal)}</td>
-          <td><input class="cell-input" data-item-field="garantia" value="${esc(it.garantia)}" placeholder="—" /></td>
-          <td><input class="cell-input" data-item-field="prazo" value="${esc(it.prazo)}" placeholder="—" /></td>
+          <td><input class="cell-input" data-item-field="garantia" value="${esc(it.garantia)}" placeholder="—" ${disAttr} /></td>
+          <td><input class="cell-input" data-item-field="prazo" value="${esc(it.prazo)}" placeholder="—" ${disAttr} /></td>
           <td class="col-specs-link">
             <button class="specs-count-btn" data-filter-by-item="Item ${esc(it.item)}" title="Filtrar especificações deste item">
               ${specCount} req.
             </button>
           </td>
           <td>
-            <select class="pill-select ${statusClass}" data-item-field="status">
+            <select class="pill-select ${statusClass}" data-item-field="status" ${disAttr}>
               ${COMPLIANCES.map(c => `<option value="${c}" ${it.status === c ? 'selected' : ''}>${c}</option>`).join('')}
             </select>
           </td>
           <td class="col-act">
-            <button class="icon-btn" data-dup-item="${esc(it.id)}" title="Duplicar item">⧉</button>
-            <button class="icon-btn danger" data-delete-item="${esc(it.id)}" title="Remover item">✕</button>
+            ${editable ? `<button class="icon-btn" data-dup-item="${esc(it.id)}" title="Duplicar item">⧉</button><button class="icon-btn danger" data-delete-item="${esc(it.id)}" title="Remover item">✕</button>` : '<span style="color:var(--text-muted);font-size:11px">—</span>'}
           </td>
         </tr>`;
       })
@@ -1623,6 +1922,9 @@
         .map(p => {
           const isActive = p.id === state.activeId;
           const date = p.updatedAt ? new Date(p.updatedAt).toLocaleString('pt-BR') : '';
+          const role = getProjectRole(p);
+          const allowEdit = canEditProject(p);
+          const allowDelete = canDeleteProject(p);
           const storageBadge = p._cloudId
             ? `<span class="history-storage-pill cloud">☁ Nuvem</span>`
             : `<span class="history-storage-pill">Local</span>`;
@@ -1630,12 +1932,13 @@
           <div class="history-item-head">
             <div class="history-item-title" data-open-project="${esc(p.id)}">${esc(p.metadata?.titulo || p.sourceName)}</div>
             <div class="history-item-actions">
-              <button class="icon-btn" data-rename-project="${esc(p.id)}" title="Renomear projeto">✎</button>
-              <button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>
+              <button class="icon-btn" data-perms-project="${esc(p.id)}" title="Proprietário e permissões">👥</button>
+              ${allowEdit ? `<button class="icon-btn" data-rename-project="${esc(p.id)}" title="Renomear projeto">✎</button>` : ''}
+              ${allowDelete ? `<button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>` : ''}
             </div>
           </div>
           <div class="history-item-meta">
-            ${(p.items || []).length} itens • ${(p.specs || []).length} especificações • ${esc(p.sourceFormat || 'TR')} ${storageBadge}
+            ${(p.items || []).length} itens • ${(p.specs || []).length} especificações • ${esc(p.sourceFormat || 'TR')} ${roleBadgeHtml(role)} ${storageBadge}
           </div>
           <div class="history-item-meta">${date}</div>
         </div>`;
@@ -1719,10 +2022,17 @@
       }
     });
 
-    document.getElementById('btnGateContinueLocal').addEventListener('click', () => {
+    document.getElementById('btnGateContinueLocal').addEventListener('click', async () => {
       setLocalModeBypassed(true);
-      enterApp({ preferLanding: !state.activeId || state.projects.length > 1 });
-      toast('Modo local/offline ativado. Você pode entrar com sua conta a qualquer momento.', 'info');
+      // Security: filter out any owned projects from memory before entering anonymous mode
+      state.projects = state.projects.filter(p => !p._ownerId);
+      if (state.activeId && !state.projects.some(p => p.id === state.activeId)) {
+        state.activeId = null;
+      }
+      updateSavedCount();
+      enterApp({ preferLanding: true });
+      await runCloudSync({ silent: true });
+      toast('Acesso sem login ativo: exibindo apenas projetos sem proprietário.', 'info');
     });
 
     // Brand home button
@@ -1770,6 +2080,11 @@
     });
 
     document.getElementById('landingProjectsGrid').addEventListener('click', e => {
+      const permBtn = e.target.closest('[data-perms-project]');
+      if (permBtn) {
+        openPermissionsModal(permBtn.dataset.permsProject);
+        return;
+      }
       const renameBtn = e.target.closest('[data-rename-project]');
       if (renameBtn) {
         openRenameModal('rename', renameBtn.dataset.renameProject);
@@ -1783,6 +2098,127 @@
       const openBtn = e.target.closest('[data-open-project]');
       if (openBtn) {
         selectProject(openBtn.dataset.openProject);
+      }
+    });
+
+    // Permissions & Ownership Modal events
+    document.getElementById('btnProjectPermissions').addEventListener('click', () => {
+      if (state.activeId) openPermissionsModal(state.activeId);
+    });
+
+    document.getElementById('btnReadOnlyViewPerms').addEventListener('click', () => {
+      if (state.activeId) openPermissionsModal(state.activeId);
+    });
+
+    document.getElementById('permAddForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const proj = state.projects.find(p => p.id === state.permModalProjectId);
+      if (!proj || !proj._cloudId) return;
+      const emailInput = document.getElementById('permAddEmail');
+      const roleSelect = document.getElementById('permAddRole');
+      const btn = document.getElementById('btnPermAddMember');
+      const email = (emailInput?.value || '').trim();
+      const role = roleSelect?.value || 'viewer';
+
+      if (!email) {
+        showPermFeedback('Informe o e-mail do usuário.', 'error');
+        emailInput?.focus();
+        return;
+      }
+
+      btn.disabled = true;
+      showPermFeedback('');
+      try {
+        const updated = await window.TRStorage.setProjectMember(proj._cloudId, email, role);
+        state.permModalData = updated;
+        renderPermissionsModalData(proj, updated);
+        emailInput.value = '';
+        showPermFeedback(`Permissão de ${role === 'editor' ? 'Editor' : 'Visualizador'} salva para ${email}.`, 'success');
+      } catch (err) {
+        showPermFeedback(err.message || 'Não foi possível conceder permissão.', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('permMembersList').addEventListener('change', async e => {
+      const email = e.target.dataset.permChangeRole;
+      if (!email) return;
+      const proj = state.projects.find(p => p.id === state.permModalProjectId);
+      if (!proj || !proj._cloudId) return;
+      const role = e.target.value;
+      showPermFeedback('');
+      try {
+        const updated = await window.TRStorage.setProjectMember(proj._cloudId, email, role);
+        state.permModalData = updated;
+        renderPermissionsModalData(proj, updated);
+        showPermFeedback(`Permissão de ${email} atualizada para ${role === 'editor' ? 'Editor' : 'Visualizador'}.`, 'success');
+      } catch (err) {
+        showPermFeedback(err.message || 'Erro ao alterar permissão.', 'error');
+      }
+    });
+
+    document.getElementById('permMembersList').addEventListener('click', async e => {
+      const remBtn = e.target.closest('[data-perm-remove-user]');
+      if (!remBtn) return;
+      const userId = remBtn.dataset.permRemoveUser;
+      const proj = state.projects.find(p => p.id === state.permModalProjectId);
+      if (!proj || !proj._cloudId) return;
+      const currentUid = window.TRStorage?.getUser()?.id || null;
+      const isSelf = currentUid && userId === currentUid;
+
+      showPermFeedback('');
+      try {
+        if (isSelf) {
+          await window.TRStorage.removeProjectMember(proj._cloudId, userId);
+          closeModal('permissionsModal');
+          state.projects = state.projects.filter(p => p.id !== proj.id);
+          if (state.activeId === proj.id) state.activeId = state.projects[0]?.id || null;
+          persistProjects({ skipCloud: true });
+          renderProjectSelector();
+          renderLandingProjects();
+          if (state.activeId) renderWorkspace();
+          else showLanding();
+          toast('Você saiu do projeto compartilhado.', 'info');
+          return;
+        }
+        const updated = await window.TRStorage.removeProjectMember(proj._cloudId, userId);
+        state.permModalData = updated;
+        renderPermissionsModalData(proj, updated);
+        showPermFeedback('Acesso do usuário revogado.', 'success');
+      } catch (err) {
+        showPermFeedback(err.message || 'Erro ao remover permissão.', 'error');
+      }
+    });
+
+    document.getElementById('permTransferForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const proj = state.projects.find(p => p.id === state.permModalProjectId);
+      if (!proj || !proj._cloudId) return;
+      const emailInput = document.getElementById('permTransferEmail');
+      const btn = document.getElementById('btnPermTransferOwner');
+      const newOwnerEmail = (emailInput?.value || '').trim();
+      if (!newOwnerEmail) {
+        showPermFeedback('Informe o e-mail do novo proprietário.', 'error');
+        emailInput?.focus();
+        return;
+      }
+
+      btn.disabled = true;
+      showPermFeedback('');
+      try {
+        await window.TRStorage.transferProjectOwnership(proj._cloudId, newOwnerEmail);
+        const updated = await window.TRStorage.getProjectPermissions(proj._cloudId);
+        state.permModalData = updated;
+        renderPermissionsModalData(proj, updated);
+        emailInput.value = '';
+        persistProjects({ skipCloud: true });
+        showPermFeedback(`Propriedade transferida para ${newOwnerEmail}! Você agora é Editor deste projeto.`, 'success');
+        toast(`Propriedade transferida para ${newOwnerEmail}!`, 'success');
+      } catch (err) {
+        showPermFeedback(err.message || 'Não foi possível transferir a propriedade.', 'error');
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -1952,6 +2388,11 @@
         runCloudSync();
         return;
       }
+      const permBtn = e.target.closest('[data-perms-project]');
+      if (permBtn) {
+        openPermissionsModal(permBtn.dataset.permsProject);
+        return;
+      }
       const renameBtn = e.target.closest('[data-rename-project]');
       if (renameBtn) {
         openRenameModal('rename', renameBtn.dataset.renameProject);
@@ -2046,12 +2487,17 @@
     });
 
     document.getElementById('btnCloudSignOut').addEventListener('click', async () => {
-      await window.TRStorage.signOut();
+      const remainingUnowned = await window.TRStorage.signOut();
+      state.projects = Array.isArray(remainingUnowned) ? remainingUnowned : [];
+      state.activeId = null;
+      state.undoStack = [];
+      state.redoStack = [];
       setLocalModeBypassed(false);
       closeModal('cloudModal');
+      updateSavedCount();
       updateCloudUi();
       showAuthGate();
-      toast('Sessão encerrada.', 'info');
+      toast('Sessão encerrada. Projetos privados removidos da sessão local.', 'info');
     });
 
     // Export actions
@@ -2199,6 +2645,7 @@
 
     // Metadata inline editing
     document.getElementById('metaBar').addEventListener('change', e => {
+      if (!canEditActive(true)) return;
       const key = e.target.dataset.meta;
       if (!key) return;
       const p = getActiveProject();
@@ -2259,6 +2706,7 @@
 
     // Bulk mark visible specs as "Atende"
     document.getElementById('btnBulkAttend').addEventListener('click', () => {
+      if (!canEditActive(true)) return;
       const p = getActiveProject();
       if (!p) return;
       const visible = getFilteredSpecs(p);
@@ -2273,6 +2721,7 @@
 
     // Add Spec
     document.getElementById('btnAddSpec').addEventListener('click', () => {
+      if (!canEditActive(true)) return;
       const p = getActiveProject();
       if (!p) return;
       pushUndoSnapshot();
@@ -2302,6 +2751,7 @@
     // Inline editing & actions on Specs table
     const specsBody = document.getElementById('specsTableBody');
     specsBody.addEventListener('change', e => {
+      if (!canEditActive(true)) return;
       const field = e.target.dataset.specField;
       if (!field) return;
       const tr = e.target.closest('tr[data-spec-id]');
@@ -2327,6 +2777,7 @@
     specsBody.addEventListener('click', e => {
       const delBtn = e.target.closest('[data-delete-spec]');
       if (delBtn) {
+        if (!canEditActive(true)) return;
         const p = getActiveProject();
         if (!p) return;
         pushUndoSnapshot();
@@ -2369,6 +2820,7 @@
 
     // Add Item
     document.getElementById('btnAddItem').addEventListener('click', () => {
+      if (!canEditActive(true)) return;
       const p = getActiveProject();
       if (!p) return;
       pushUndoSnapshot();
@@ -2401,6 +2853,7 @@
     // Inline editing & actions on Items table
     const itemsBody = document.getElementById('itemsTableBody');
     itemsBody.addEventListener('change', e => {
+      if (!canEditActive(true)) return;
       const field = e.target.dataset.itemField;
       if (!field) return;
       const tr = e.target.closest('tr[data-item-id]');
@@ -2443,6 +2896,7 @@
       }
       const dupBtn = e.target.closest('[data-dup-item]');
       if (dupBtn) {
+        if (!canEditActive(true)) return;
         const p = getActiveProject();
         const orig = p?.items.find(i => i.id === dupBtn.dataset.dupItem);
         if (!orig) return;
@@ -2463,6 +2917,7 @@
       }
       const delBtn = e.target.closest('[data-delete-item]');
       if (delBtn) {
+        if (!canEditActive(true)) return;
         const p = getActiveProject();
         if (!p) return;
         pushUndoSnapshot();
@@ -2491,6 +2946,7 @@
     });
 
     btnAddSelection.addEventListener('click', () => {
+      if (!canEditActive(true)) return;
       const p = getActiveProject();
       if (!p || !state.selectedDocText) return;
       pushUndoSnapshot();
@@ -2541,7 +2997,7 @@
     // Keyboard shortcuts (Escape to close modals/drawer, Ctrl+Z / Ctrl+Y)
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape') {
-        const openModalIds = ['renameProjectModal', 'cloudModal', 'importModal', 'aiModal'];
+        const openModalIds = ['permissionsModal', 'renameProjectModal', 'cloudModal', 'importModal', 'aiModal'];
         for (const mid of openModalIds) {
           const el = document.getElementById(mid);
           if (el && !el.hidden) {
