@@ -15,10 +15,63 @@
 </head>
 <body>
   <div id="app" class="app-shell">
+    <!-- AUTH GATE VIEW (LOGIN / CADASTRO COM FALLBACK LOCAL) -->
+    <main id="authGateView" class="auth-gate-view" hidden>
+      <div class="auth-gate-card card">
+        <div class="auth-gate-brand">
+          <div class="brand-logo auth-gate-logo" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+              <path d="M3 9h18"></path>
+              <path d="M9 21V9"></path>
+              <path d="M14 14l2 2 4-4"></path>
+            </svg>
+          </div>
+          <div>
+            <h1 class="auth-gate-title">TRSheet</h1>
+            <p class="auth-gate-sub">Planilhador de Termos de Referência e Especificações Técnicas</p>
+          </div>
+        </div>
+
+        <p class="auth-gate-desc">
+          Entre com seu e-mail e senha para acessar seus projetos salvos no <strong>Supabase</strong> ou crie uma conta gratuitamente.
+        </p>
+
+        <div class="import-tabs auth-gate-tabs">
+          <button class="import-tab active" data-gate-auth-tab="signin">Entrar</button>
+          <button class="import-tab" data-gate-auth-tab="signup">Criar Conta</button>
+        </div>
+
+        <form id="gateAuthForm" novalidate>
+          <div class="form-group">
+            <label for="gateEmail">E-mail</label>
+            <input type="email" id="gateEmail" class="input-full" placeholder="voce@empresa.com.br" autocomplete="email" required />
+          </div>
+          <div class="form-group">
+            <label for="gatePassword">Senha</label>
+            <input type="password" id="gatePassword" class="input-full" placeholder="Mínimo 6 caracteres" autocomplete="current-password" required />
+          </div>
+          <div id="gateAuthFeedback" class="cloud-feedback" hidden></div>
+          <button type="submit" class="btn btn-primary auth-gate-submit" id="btnGateSubmit">
+            Entrar no TRSheet
+          </button>
+        </form>
+
+        <div class="auth-gate-divider"><span>ou</span></div>
+
+        <button type="button" class="btn btn-secondary auth-gate-local-btn" id="btnGateContinueLocal">
+          Continuar sem login (Modo Local / Offline)
+        </button>
+        <p class="auth-gate-footnote">
+          No modo local, seus projetos ficam salvos apenas neste navegador e podem ser sincronizados na nuvem depois.
+        </p>
+      </div>
+    </main>
+
     <!-- TOP BAR -->
-    <header class="topbar">
+    <header class="topbar" id="appTopbar">
       <div class="topbar-left">
-        <div class="brand" id="btnGoHome" title="Voltar à tela inicial">
+        <div class="brand" id="btnGoHome" title="Voltar à tela inicial e Meus Projetos">
           <div class="brand-logo" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="3" width="18" height="18" rx="3"></rect>
@@ -32,9 +85,16 @@
             <span class="brand-sub">Planilhador de Especificações</span>
           </div>
         </div>
+
+        <div class="project-switcher-wrap" id="projectSwitcherWrap" hidden>
+          <label for="projectSwitcher" class="sr-only">Selecionar projeto</label>
+          <select id="projectSwitcher" class="project-switcher-select" title="Selecionar ou trocar de projeto"></select>
+        </div>
+
         <div class="doc-pill" id="activeDocPill" hidden>
           <span class="doc-pill-format" id="docFormatBadge">DOCX</span>
-          <span class="doc-pill-title" id="docTitleText">Termo de Referência</span>
+          <input type="text" class="doc-pill-title-input" id="docTitleInput" value="Termo de Referência" aria-label="Nome do projeto" title="Clique para editar o nome do projeto" />
+          <svg class="doc-pill-edit-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
         </div>
       </div>
 
@@ -46,21 +106,21 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
         </button>
 
-        <button class="btn btn-secondary btn-sm" id="btnHistory" title="Termos de Referência salvos">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
-          <span>Salvos</span>
+        <button class="btn btn-secondary btn-sm" id="btnHistory" title="Selecionar e gerenciar projetos salvos">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>Projetos</span>
           <span class="count-chip" id="savedCountChip">0</span>
         </button>
 
-        <button class="btn btn-secondary btn-sm cloud-btn status-local" id="btnCloudAuth" title="Sincronização na nuvem (Supabase) — modo local ativo">
+        <button class="btn btn-secondary btn-sm cloud-btn status-local" id="btnCloudAuth" title="Conta e sincronização na nuvem (Supabase)">
           <span class="cloud-dot" aria-hidden="true"></span>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
           <span class="hide-sm" id="cloudBtnLabel">Local</span>
         </button>
 
         <button class="btn btn-secondary btn-sm" id="btnNewImport" hidden>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          <span>Importar TR</span>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>Novo Projeto</span>
         </button>
 
         <div class="export-group" id="exportGroup" hidden>
@@ -105,6 +165,24 @@
         </p>
       </div>
 
+      <!-- MY PROJECTS SELECTOR HUB -->
+      <section id="landingProjectsSection" class="card landing-projects-card" hidden>
+        <div class="landing-projects-head">
+          <div class="landing-projects-title-wrap">
+            <h2>Meus Projetos</h2>
+            <span class="badge-muted" id="landingProjectsCount">0 projetos</span>
+          </div>
+          <div class="landing-projects-controls">
+            <div class="search-box landing-projects-search">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="text" id="landingProjectsSearch" placeholder="Buscar projeto por nome, órgão ou processo..." />
+            </div>
+            <button class="btn btn-secondary btn-xs" id="btnNewBlankProject">+ Novo Projeto</button>
+          </div>
+        </div>
+        <div id="landingProjectsGrid" class="projects-grid"></div>
+      </section>
+
       <div class="landing-grid">
         <!-- Import Card -->
         <section class="card import-card">
@@ -115,6 +193,10 @@
           </div>
 
           <div id="importTabUpload" class="import-pane">
+            <div class="upload-title-row">
+              <label for="uploadTitleInput" class="field-label">Nome do projeto (opcional)</label>
+              <input type="text" id="uploadTitleInput" class="input-full" placeholder="Ex.: Pregão 015/2026 — Notebooks Secretaria de Saúde" />
+            </div>
             <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Clique ou arraste um Termo de Referência para importar">
               <input type="file" id="fileInput" accept=".pdf,.docx,.txt,.md,.html,.htm,.csv,.tsv,.rtf,.json" hidden />
               <div class="drop-zone-icon">
@@ -202,6 +284,10 @@
       <section class="meta-bar" id="metaBar">
         <div class="meta-summary-row">
           <div class="meta-items-inline">
+            <div class="meta-chip meta-chip-title">
+              <span class="meta-label">Projeto</span>
+              <input type="text" class="meta-inline-input meta-title-input" data-meta="titulo" placeholder="Nome do projeto..." />
+            </div>
             <div class="meta-chip">
               <span class="meta-label">Órgão</span>
               <input type="text" class="meta-inline-input" data-meta="orgao" />
@@ -554,7 +640,7 @@
   <div class="modal-backdrop" id="importModal" hidden>
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3>Importar Novo Termo de Referência</h3>
+        <h3>Criar ou Importar Projeto</h3>
         <button class="modal-close" data-close-modal="importModal">&times;</button>
       </div>
       <div class="modal-body" id="importModalBody">
@@ -565,6 +651,10 @@
           <button class="import-tab" data-modal-import-tab="samples">Modelos Prontos</button>
         </div>
         <div id="modalTabUpload" class="import-pane">
+          <div class="upload-title-row">
+            <label for="modalUploadTitle" class="field-label">Nome do projeto (opcional)</label>
+            <input type="text" id="modalUploadTitle" class="input-full" placeholder="Ex.: TR 015/2026 — Equipamentos de TI" />
+          </div>
           <div id="modalDropZone" class="drop-zone drop-zone-compact" tabindex="0" role="button">
             <input type="file" id="modalFileInput" accept=".pdf,.docx,.txt,.md,.html,.htm,.csv,.tsv,.rtf,.json" hidden />
             <div class="drop-zone-title">Arraste ou clique para selecionar arquivo</div>
@@ -658,7 +748,7 @@
             </p>
           </div>
           <div class="modal-actions">
-            <button type="button" class="btn btn-ghost" id="btnCloudSignOut">Sair (Modo Local)</button>
+            <button type="button" class="btn btn-ghost" id="btnCloudSignOut">Sair da Conta</button>
             <button type="button" class="btn btn-primary" id="btnCloudSyncNow">Sincronizar Agora</button>
           </div>
         </div>
@@ -700,12 +790,41 @@
     </div>
   </div>
 
+  <!-- MODAL: RENOMEAR / CRIAR PROJETO -->
+  <div class="modal-backdrop" id="renameProjectModal" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="renameProjectModalTitle">Renomear Projeto</h3>
+        <button class="modal-close" data-close-modal="renameProjectModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="renameProjectForm" novalidate>
+          <div class="form-group">
+            <label for="renameProjectInput">Nome do Projeto</label>
+            <input type="text" id="renameProjectInput" class="input-full" placeholder="Ex.: Pregão 015/2026 — Notebooks Corporativos" required />
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="renameProjectModal">Cancelar</button>
+            <button type="submit" class="btn btn-primary" id="btnRenameProjectSave">Salvar Nome</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <!-- DRAWER: PROJETOS SALVOS -->
   <div class="drawer-backdrop" id="historyDrawer" hidden>
     <div class="drawer">
       <div class="modal-header">
-        <h3>Termos de Referência Salvos</h3>
+        <h3>Meus Projetos</h3>
         <button class="modal-close" id="btnCloseHistory">&times;</button>
+      </div>
+      <div class="drawer-tools">
+        <div class="search-box" style="flex:1;min-width:0">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="drawerProjectSearch" placeholder="Filtrar projetos..." />
+        </div>
+        <button class="btn btn-primary btn-xs" id="btnDrawerNewProject">+ Novo</button>
       </div>
       <div class="drawer-body" id="historyList"></div>
     </div>

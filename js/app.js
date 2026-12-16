@@ -8,6 +8,7 @@
   const STORAGE_ACTIVE_KEY = 'trsheet_active_id_v1';
   const STORAGE_AI_KEY = 'trsheet_ai_config_v1';
   const STORAGE_THEME_KEY = 'trsheet_theme_v1';
+  const STORAGE_LOCAL_MODE_KEY = 'trsheet_local_mode_v1';
 
   const CATEGORIES = [
     'Hardware & TI',
@@ -46,10 +47,30 @@
     },
     aiConfig: loadAiConfig(),
     selectedDocText: '',
-    cloudAuthMode: 'signin'
+    cloudAuthMode: 'signin',
+    gateAuthMode: 'signin',
+    renameModalMode: 'rename',
+    renameTargetId: null,
+    projectSearchLanding: '',
+    projectSearchDrawer: ''
   };
 
   // ==================== INITIALIZATION ====================
+
+  function isLocalModeBypassed() {
+    try {
+      return sessionStorage.getItem(STORAGE_LOCAL_MODE_KEY) === '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function setLocalModeBypassed(val) {
+    try {
+      if (val) sessionStorage.setItem(STORAGE_LOCAL_MODE_KEY, '1');
+      else sessionStorage.removeItem(STORAGE_LOCAL_MODE_KEY);
+    } catch (_) {}
+  }
 
   function init() {
     applySavedTheme();
@@ -58,14 +79,33 @@
     bindEvents();
     updateAiUi();
     updateCloudUi();
+    updateSavedCount();
 
-    if (state.activeId && getActiveProject()) {
+    if (isLocalModeBypassed()) {
+      enterApp();
+    } else {
+      showAuthGate();
+    }
+    initCloudSync();
+  }
+
+  function showAuthGate() {
+    document.getElementById('authGateView').hidden = false;
+    document.getElementById('appTopbar').hidden = true;
+    document.getElementById('landingView').hidden = true;
+    document.getElementById('workspaceView').hidden = true;
+    showGateFeedback('');
+  }
+
+  function enterApp({ preferLanding = false } = {}) {
+    document.getElementById('authGateView').hidden = true;
+    document.getElementById('appTopbar').hidden = false;
+    renderProjectSelector();
+    if (!preferLanding && state.activeId && getActiveProject()) {
       openWorkspace();
     } else {
       showLanding();
     }
-    updateSavedCount();
-    initCloudSync();
   }
 
   function getActiveProject() {
@@ -133,14 +173,23 @@
     window.TRStorage.onAuthChange(async (event, user) => {
       updateCloudUi();
       if (user && (event === 'SIGNED_IN' || event === 'ONLINE_RECONNECT')) {
+        setLocalModeBypassed(false);
+        const wasOnGate = !document.getElementById('authGateView').hidden;
         await runCloudSync({ silent: event === 'ONLINE_RECONNECT' });
+        if (wasOnGate) {
+          enterApp({ preferLanding: !state.activeId || state.projects.length > 1 });
+        }
       }
     });
 
     const user = await window.TRStorage.initAuth();
     updateCloudUi();
     if (user) {
+      setLocalModeBypassed(false);
       await runCloudSync({ silent: true });
+      enterApp();
+    } else if (!isLocalModeBypassed()) {
+      showAuthGate();
     }
   }
 
@@ -154,6 +203,8 @@
       }
       window.TRStorage.saveLocalProjects(state.projects, state.activeId);
       updateSavedCount();
+      renderProjectSelector();
+      renderLandingProjects();
       if (state.activeId && !document.getElementById('workspaceView').hidden) {
         renderWorkspace();
       }
@@ -228,6 +279,20 @@
 
   function showCloudFeedback(message, type = 'info') {
     const el = document.getElementById('cloudAuthFeedback');
+    if (!el) return;
+    if (!message) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'cloud-feedback';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = message;
+    el.className = `cloud-feedback ${type}`;
+  }
+
+  function showGateFeedback(message, type = 'info') {
+    const el = document.getElementById('gateAuthFeedback');
     if (!el) return;
     if (!message) {
       el.hidden = true;
@@ -327,13 +392,20 @@
 
   // ==================== IMPORT PIPELINE ====================
 
-  async function handleFileImport(file) {
+  async function handleFileImport(file, customTitle = '') {
     if (!file) return;
+    const cleanTitle = String(customTitle || '').trim();
     showLoading(`Lendo arquivo "${file.name}"...`);
     try {
       const imported = await window.TRImporters.importFile(file);
       if (imported.type === 'project') {
+        if (cleanTitle) {
+          imported.project.metadata = imported.project.metadata || {};
+          imported.project.metadata.titulo = cleanTitle;
+          imported.project.sourceName = cleanTitle;
+        }
         addAndOpenProject(imported.project);
+        closeModal('importModal');
         toast(`Projeto "${imported.project.metadata?.titulo || file.name}" restaurado!`, 'success');
         return;
       }
@@ -344,7 +416,8 @@
 
       await processRawText(imported.text, {
         fileName: imported.fileName,
-        format: imported.format
+        format: imported.format,
+        customTitle: cleanTitle
       });
     } catch (err) {
       console.error(err);
@@ -407,8 +480,122 @@
     state.undoStack = [];
     state.redoStack = [];
     resetFilters();
-    persistProjects();
+    persistProjects({ project, immediate: true });
+    renderProjectSelector();
+    renderLandingProjects();
     openWorkspace();
+  }
+
+  function selectProject(projectId) {
+    const found = state.projects.find(p => p.id === projectId);
+    if (!found) return;
+    state.activeId = found.id;
+    state.undoStack = [];
+    state.redoStack = [];
+    resetFilters();
+    persistProjects({ skipCloud: true });
+    document.getElementById('historyDrawer').hidden = true;
+    openWorkspace();
+  }
+
+  function renameProject(projectId, newTitle) {
+    const trimmed = String(newTitle || '').trim();
+    const proj = state.projects.find(p => p.id === projectId);
+    if (!proj) return false;
+    if (!trimmed) {
+      toast('O nome do projeto não pode ficar vazio.', 'error');
+      // Restore displayed input value if active
+      if (proj.id === state.activeId) {
+        const titleInput = document.getElementById('docTitleInput');
+        if (titleInput) titleInput.value = proj.metadata?.titulo || proj.sourceName;
+      }
+      return false;
+    }
+
+    const currentTitle = proj.metadata?.titulo || proj.sourceName || '';
+    if (trimmed === currentTitle) return true;
+
+    if (proj.id === state.activeId) {
+      pushUndoSnapshot();
+    }
+
+    proj.metadata = proj.metadata || {};
+    proj.metadata.titulo = trimmed;
+    proj.sourceName = trimmed;
+    proj.updatedAt = new Date().toISOString();
+
+    persistProjects({ project: proj });
+    renderProjectSelector();
+    renderLandingProjects();
+    if (!document.getElementById('historyDrawer').hidden) {
+      renderHistoryDrawer();
+    }
+    if (proj.id === state.activeId) {
+      const titleInput = document.getElementById('docTitleInput');
+      if (titleInput) titleInput.value = trimmed;
+      const metaTitle = document.querySelector('#metaBar [data-meta="titulo"]');
+      if (metaTitle) metaTitle.value = trimmed;
+    }
+    toast(`Projeto renomeado para "${trimmed}".`, 'success');
+    return true;
+  }
+
+  function createBlankNamedProject(title) {
+    const cleanTitle = String(title || '').trim() || 'Novo Projeto';
+    const project = window.TRParser.createManualProject('', { title: cleanTitle });
+    addAndOpenProject(project);
+    setActiveTab('manual');
+    setTimeout(() => document.getElementById('wsManualTextarea')?.focus(), 50);
+    toast(`Projeto "${cleanTitle}" criado! Adicione especificações na Lista Manual ou importe um TR.`, 'success');
+  }
+
+  function openRenameModal(mode, projectId = null) {
+    state.renameModalMode = mode;
+    state.renameTargetId = projectId;
+    const modal = document.getElementById('renameProjectModal');
+    const titleEl = document.getElementById('renameProjectModalTitle');
+    const saveBtn = document.getElementById('btnRenameProjectSave');
+    const input = document.getElementById('renameProjectInput');
+    if (!modal || !input) return;
+
+    if (mode === 'create') {
+      if (titleEl) titleEl.textContent = 'Criar Novo Projeto';
+      if (saveBtn) saveBtn.textContent = 'Criar Projeto';
+      input.value = '';
+    } else {
+      const proj = state.projects.find(p => p.id === projectId);
+      if (!proj) return;
+      if (titleEl) titleEl.textContent = 'Renomear Projeto';
+      if (saveBtn) saveBtn.textContent = 'Salvar Nome';
+      input.value = proj.metadata?.titulo || proj.sourceName || '';
+    }
+
+    modal.hidden = false;
+    setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 30);
+  }
+
+  function deleteProjectById(id) {
+    state.projects = state.projects.filter(p => p.id !== id);
+    if (state.activeId === id) {
+      state.activeId = state.projects[0]?.id || null;
+    }
+    persistProjects({ skipCloud: true });
+    if (window.TRStorage && window.TRStorage.getUser()) {
+      window.TRStorage.deleteProjectFromCloud(id);
+    }
+    renderProjectSelector();
+    renderLandingProjects();
+    if (!document.getElementById('historyDrawer').hidden) {
+      renderHistoryDrawer();
+    }
+    if (!document.getElementById('workspaceView').hidden) {
+      if (state.activeId) renderWorkspace();
+      else showLanding();
+    }
+    toast('Projeto removido.', 'info');
   }
 
   function loadSampleById(sampleId) {
@@ -463,6 +650,8 @@
     document.getElementById('exportGroup').hidden = true;
     document.getElementById('btnUndo').hidden = true;
     document.getElementById('btnRedo').hidden = true;
+    renderProjectSelector();
+    renderLandingProjects();
   }
 
   function openWorkspace() {
@@ -474,6 +663,7 @@
     document.getElementById('btnUndo').hidden = false;
     document.getElementById('btnRedo').hidden = false;
     updateUndoButtons();
+    renderProjectSelector();
     renderWorkspace();
   }
 
@@ -519,6 +709,94 @@
     document.getElementById('modalSamplesList').innerHTML = html;
   }
 
+  function renderProjectSelector() {
+    const wrap = document.getElementById('projectSwitcherWrap');
+    const sel = document.getElementById('projectSwitcher');
+    if (!wrap || !sel) return;
+
+    if (!state.projects.length) {
+      wrap.hidden = true;
+      return;
+    }
+
+    wrap.hidden = false;
+    const onLanding = !document.getElementById('landingView').hidden;
+    const placeholderOpt = onLanding ? `<option value="" selected>Selecionar projeto...</option>` : '';
+    const projectOpts = state.projects
+      .map(p => {
+        const title = truncate(p.metadata?.titulo || p.sourceName || 'Sem título', 34);
+        const count = (p.specs || []).length;
+        const selected = !onLanding && p.id === state.activeId ? 'selected' : '';
+        return `<option value="${esc(p.id)}" ${selected}>${esc(title)} (${count} specs)</option>`;
+      })
+      .join('');
+
+    sel.innerHTML =
+      placeholderOpt +
+      projectOpts +
+      `<option value="__home__">📁 Ver todos os projetos...</option>` +
+      `<option value="__new__">＋ Criar novo projeto...</option>`;
+  }
+
+  function renderLandingProjects() {
+    const section = document.getElementById('landingProjectsSection');
+    const grid = document.getElementById('landingProjectsGrid');
+    const countEl = document.getElementById('landingProjectsCount');
+    if (!section || !grid) return;
+
+    if (!state.projects.length) {
+      section.hidden = true;
+      return;
+    }
+
+    section.hidden = false;
+    const q = state.projectSearchLanding.trim().toLowerCase();
+    const filtered = state.projects.filter(p => {
+      if (!q) return true;
+      const hay = `${p.metadata?.titulo || ''} ${p.sourceName || ''} ${p.metadata?.orgao || ''} ${p.metadata?.processo || ''} ${p.sourceFormat || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (countEl) {
+      countEl.textContent = `${state.projects.length} ${state.projects.length === 1 ? 'projeto' : 'projetos'}`;
+    }
+
+    if (!filtered.length) {
+      grid.innerHTML = `<div class="manual-preview-empty" style="grid-column:1/-1">Nenhum projeto encontrado para "${esc(state.projectSearchLanding)}".</div>`;
+      return;
+    }
+
+    grid.innerHTML = filtered
+      .map(p => {
+        const isActive = p.id === state.activeId;
+        const title = p.metadata?.titulo || p.sourceName || 'Projeto sem nome';
+        const date = p.updatedAt ? new Date(p.updatedAt).toLocaleString('pt-BR') : '';
+        const storageBadge = p._cloudId
+          ? `<span class="history-storage-pill cloud">☁ Nuvem</span>`
+          : `<span class="history-storage-pill">Local</span>`;
+
+        return `<div class="project-card ${isActive ? 'active' : ''}">
+          <div class="project-card-top">
+            <div class="project-card-name" data-open-project="${esc(p.id)}">${esc(title)}</div>
+            <div class="project-card-actions">
+              <button class="icon-btn" data-rename-project="${esc(p.id)}" title="Renomear projeto">✎</button>
+              <button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>
+            </div>
+          </div>
+          <div class="project-card-meta">
+            <span class="doc-pill-format">${esc(p.sourceFormat || 'TR')}</span>
+            <span>${(p.items || []).length} itens • ${(p.specs || []).length} specs</span>
+            ${storageBadge}
+          </div>
+          <div class="project-card-footer">
+            <span>${date}</span>
+            <button class="btn btn-ghost btn-xs" data-open-project="${esc(p.id)}">Abrir →</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+  }
+
   function renderWorkspace() {
     const project = getActiveProject();
     if (!project) {
@@ -526,15 +804,20 @@
       return;
     }
 
-    // Header pill
+    // Header pill (editable project name)
     document.getElementById('docFormatBadge').textContent = project.sourceFormat || 'TR';
-    document.getElementById('docTitleText').textContent = project.metadata?.titulo || project.sourceName;
+    const titleInput = document.getElementById('docTitleInput');
+    if (titleInput) {
+      titleInput.value = project.metadata?.titulo || project.sourceName || 'Projeto sem nome';
+    }
 
     // Metadata inputs
     document.querySelectorAll('[data-meta]').forEach(el => {
       const key = el.dataset.meta;
       el.value = project.metadata?.[key] || '';
     });
+
+    renderProjectSelector();
 
     // KPIs, Edital Scope Banner & Tab Badges
     renderKpis(project);
@@ -1316,13 +1599,27 @@
     if (!state.projects.length) {
       container.innerHTML =
         bannerHtml +
-        `<p class="card-desc">Nenhum Termo de Referência salvo ainda. Importe um arquivo, use a Lista Manual ou teste um modelo pronto.</p>`;
+        `<p class="card-desc">Nenhum projeto salvo ainda. Crie um novo projeto, importe um arquivo ou use a Lista Manual.</p>`;
+      return;
+    }
+
+    const q = state.projectSearchDrawer.trim().toLowerCase();
+    const filtered = state.projects.filter(p => {
+      if (!q) return true;
+      const hay = `${p.metadata?.titulo || ''} ${p.sourceName || ''} ${p.metadata?.orgao || ''} ${p.metadata?.processo || ''} ${p.sourceFormat || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (!filtered.length) {
+      container.innerHTML =
+        bannerHtml +
+        `<p class="card-desc">Nenhum projeto encontrado para "${esc(state.projectSearchDrawer)}".</p>`;
       return;
     }
 
     container.innerHTML =
       bannerHtml +
-      state.projects
+      filtered
         .map(p => {
           const isActive = p.id === state.activeId;
           const date = p.updatedAt ? new Date(p.updatedAt).toLocaleString('pt-BR') : '';
@@ -1332,10 +1629,13 @@
           return `<div class="history-item ${isActive ? 'active' : ''}">
           <div class="history-item-head">
             <div class="history-item-title" data-open-project="${esc(p.id)}">${esc(p.metadata?.titulo || p.sourceName)}</div>
-            <button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>
+            <div class="history-item-actions">
+              <button class="icon-btn" data-rename-project="${esc(p.id)}" title="Renomear projeto">✎</button>
+              <button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>
+            </div>
           </div>
           <div class="history-item-meta">
-            ${p.items.length} itens • ${p.specs.length} especificações • ${esc(p.sourceFormat || 'TR')} ${storageBadge}
+            ${(p.items || []).length} itens • ${(p.specs || []).length} especificações • ${esc(p.sourceFormat || 'TR')} ${storageBadge}
           </div>
           <div class="history-item-meta">${date}</div>
         </div>`;
@@ -1350,9 +1650,171 @@
   // ==================== EVENT BINDINGS ====================
 
   function bindEvents() {
+    // Auth Gate (Login / Sign Up / Offline Local Mode)
+    document.querySelectorAll('[data-gate-auth-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.gateAuthMode = btn.dataset.gateAuthTab;
+        document.querySelectorAll('[data-gate-auth-tab]').forEach(b => b.classList.toggle('active', b === btn));
+        const submitBtn = document.getElementById('btnGateSubmit');
+        const pwd = document.getElementById('gatePassword');
+        if (submitBtn) {
+          submitBtn.textContent = state.gateAuthMode === 'signup' ? 'Criar Conta e Entrar' : 'Entrar no TRSheet';
+        }
+        if (pwd) {
+          pwd.setAttribute('autocomplete', state.gateAuthMode === 'signup' ? 'new-password' : 'current-password');
+        }
+        showGateFeedback('');
+      });
+    });
+
+    document.getElementById('gateAuthForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const email = document.getElementById('gateEmail').value.trim();
+      const password = document.getElementById('gatePassword').value;
+      const submitBtn = document.getElementById('btnGateSubmit');
+
+      if (!email || !password) {
+        showGateFeedback('Informe seu e-mail e senha para entrar.', 'error');
+        return;
+      }
+      if (password.length < 6) {
+        showGateFeedback('A senha precisa ter pelo menos 6 caracteres.', 'error');
+        return;
+      }
+
+      const prevText = submitBtn.textContent;
+      submitBtn.disabled = true;
+      submitBtn.textContent = state.gateAuthMode === 'signup' ? 'Criando conta...' : 'Entrando...';
+      showGateFeedback('');
+
+      try {
+        if (state.gateAuthMode === 'signup') {
+          const data = await window.TRStorage.signUp(email, password);
+          if (data.session) {
+            setLocalModeBypassed(false);
+            document.getElementById('gatePassword').value = '';
+            await runCloudSync();
+            enterApp({ preferLanding: !state.activeId || state.projects.length > 1 });
+            toast('Conta criada e conectada ao Supabase!', 'success');
+          } else {
+            showGateFeedback(
+              'Conta criada! Verifique seu e-mail para confirmar o cadastro e depois faça login.',
+              'success'
+            );
+          }
+        } else {
+          await window.TRStorage.signIn(email, password);
+          setLocalModeBypassed(false);
+          document.getElementById('gatePassword').value = '';
+          await runCloudSync();
+          enterApp({ preferLanding: !state.activeId || state.projects.length > 1 });
+          toast('Login realizado com sucesso!', 'success');
+        }
+      } catch (err) {
+        showGateFeedback(formatAuthError(err), 'error');
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = prevText;
+        updateCloudUi();
+      }
+    });
+
+    document.getElementById('btnGateContinueLocal').addEventListener('click', () => {
+      setLocalModeBypassed(true);
+      enterApp({ preferLanding: !state.activeId || state.projects.length > 1 });
+      toast('Modo local/offline ativado. Você pode entrar com sua conta a qualquer momento.', 'info');
+    });
+
     // Brand home button
     document.getElementById('btnGoHome').addEventListener('click', () => {
       showLanding();
+    });
+
+    // Topbar Project Switcher
+    document.getElementById('projectSwitcher').addEventListener('change', e => {
+      const val = e.target.value;
+      if (!val) return;
+      if (val === '__home__') {
+        showLanding();
+        return;
+      }
+      if (val === '__new__') {
+        renderProjectSelector();
+        openRenameModal('create');
+        return;
+      }
+      selectProject(val);
+    });
+
+    // Topbar inline project rename
+    const docTitleInput = document.getElementById('docTitleInput');
+    docTitleInput.addEventListener('change', e => {
+      if (!state.activeId) return;
+      renameProject(state.activeId, e.target.value);
+    });
+    docTitleInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        docTitleInput.blur();
+      }
+    });
+
+    // Landing "Meus Projetos" Hub
+    document.getElementById('landingProjectsSearch').addEventListener('input', e => {
+      state.projectSearchLanding = e.target.value;
+      renderLandingProjects();
+    });
+
+    document.getElementById('btnNewBlankProject').addEventListener('click', () => {
+      openRenameModal('create');
+    });
+
+    document.getElementById('landingProjectsGrid').addEventListener('click', e => {
+      const renameBtn = e.target.closest('[data-rename-project]');
+      if (renameBtn) {
+        openRenameModal('rename', renameBtn.dataset.renameProject);
+        return;
+      }
+      const delBtn = e.target.closest('[data-remove-project]');
+      if (delBtn) {
+        deleteProjectById(delBtn.dataset.removeProject);
+        return;
+      }
+      const openBtn = e.target.closest('[data-open-project]');
+      if (openBtn) {
+        selectProject(openBtn.dataset.openProject);
+      }
+    });
+
+    // Rename / Create Named Project Modal
+    document.getElementById('renameProjectForm').addEventListener('submit', e => {
+      e.preventDefault();
+      const input = document.getElementById('renameProjectInput');
+      const val = (input?.value || '').trim();
+      if (!val) {
+        toast('Informe um nome para o projeto.', 'error');
+        input?.focus();
+        return;
+      }
+      if (state.renameModalMode === 'create') {
+        closeModal('renameProjectModal');
+        createBlankNamedProject(val);
+      } else if (state.renameTargetId) {
+        if (renameProject(state.renameTargetId, val)) {
+          closeModal('renameProjectModal');
+        }
+      }
+    });
+
+    // Drawer search & new button
+    document.getElementById('drawerProjectSearch').addEventListener('input', e => {
+      state.projectSearchDrawer = e.target.value;
+      renderHistoryDrawer();
+    });
+
+    document.getElementById('btnDrawerNewProject').addEventListener('click', () => {
+      document.getElementById('historyDrawer').hidden = true;
+      openRenameModal('create');
     });
 
     // Landing import tabs
@@ -1379,8 +1841,8 @@
     });
 
     // Drop zones (landing & modal)
-    setupDropZone('dropZone', 'fileInput');
-    setupDropZone('modalDropZone', 'modalFileInput');
+    setupDropZone('dropZone', 'fileInput', 'uploadTitleInput');
+    setupDropZone('modalDropZone', 'modalFileInput', 'modalUploadTitle');
 
     // Paste buttons
     document.getElementById('btnParsePasted').addEventListener('click', () => {
@@ -1490,30 +1952,19 @@
         runCloudSync();
         return;
       }
+      const renameBtn = e.target.closest('[data-rename-project]');
+      if (renameBtn) {
+        openRenameModal('rename', renameBtn.dataset.renameProject);
+        return;
+      }
       const openBtn = e.target.closest('[data-open-project]');
       if (openBtn) {
-        state.activeId = openBtn.dataset.openProject;
-        state.undoStack = [];
-        state.redoStack = [];
-        persistProjects({ skipCloud: true });
-        document.getElementById('historyDrawer').hidden = true;
-        openWorkspace();
+        selectProject(openBtn.dataset.openProject);
+        return;
       }
       const delBtn = e.target.closest('[data-remove-project]');
       if (delBtn) {
-        const id = delBtn.dataset.removeProject;
-        state.projects = state.projects.filter(p => p.id !== id);
-        if (state.activeId === id) {
-          state.activeId = state.projects[0]?.id || null;
-        }
-        persistProjects({ skipCloud: true });
-        if (window.TRStorage && window.TRStorage.getUser()) {
-          window.TRStorage.deleteProjectFromCloud(id);
-        }
-        renderHistoryDrawer();
-        if (state.activeId) renderWorkspace();
-        else showLanding();
-        toast('Projeto removido.', 'info');
+        deleteProjectById(delBtn.dataset.removeProject);
       }
     });
 
@@ -1596,9 +2047,11 @@
 
     document.getElementById('btnCloudSignOut').addEventListener('click', async () => {
       await window.TRStorage.signOut();
+      setLocalModeBypassed(false);
       closeModal('cloudModal');
       updateCloudUi();
-      toast('Desconectado da nuvem. Continuando em modo local/offline.', 'info');
+      showAuthGate();
+      toast('Sessão encerrada.', 'info');
     });
 
     // Export actions
@@ -1740,6 +2193,10 @@
       if (!key) return;
       const p = getActiveProject();
       if (!p) return;
+      if (key === 'titulo') {
+        renameProject(p.id, e.target.value);
+        return;
+      }
       pushUndoSnapshot();
       p.metadata[key] = e.target.value;
       p.updatedAt = new Date().toISOString();
@@ -2071,8 +2528,23 @@
       renderSpecsTable(getActiveProject());
     });
 
-    // Keyboard shortcuts (Ctrl+Z / Ctrl+Y)
+    // Keyboard shortcuts (Escape to close modals/drawer, Ctrl+Z / Ctrl+Y)
     document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        const openModalIds = ['renameProjectModal', 'cloudModal', 'importModal', 'aiModal'];
+        for (const mid of openModalIds) {
+          const el = document.getElementById(mid);
+          if (el && !el.hidden) {
+            el.hidden = true;
+            return;
+          }
+        }
+        const drawer = document.getElementById('historyDrawer');
+        if (drawer && !drawer.hidden) {
+          drawer.hidden = true;
+          return;
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
         e.preventDefault();
         if (e.shiftKey) redo();
@@ -2084,10 +2556,19 @@
     });
   }
 
-  function setupDropZone(zoneId, inputId) {
+  function setupDropZone(zoneId, inputId, titleInputId) {
     const zone = document.getElementById(zoneId);
     const input = document.getElementById(inputId);
     if (!zone || !input) return;
+
+    function consumeCustomTitle() {
+      if (!titleInputId) return '';
+      const el = document.getElementById(titleInputId);
+      if (!el) return '';
+      const v = el.value.trim();
+      el.value = '';
+      return v;
+    }
 
     zone.addEventListener('click', () => input.click());
     zone.addEventListener('keydown', e => {
@@ -2098,7 +2579,7 @@
     });
     input.addEventListener('change', () => {
       if (input.files && input.files[0]) {
-        handleFileImport(input.files[0]);
+        handleFileImport(input.files[0], consumeCustomTitle());
         input.value = '';
       }
     });
@@ -2111,7 +2592,7 @@
       e.preventDefault();
       zone.classList.remove('drag-over');
       const file = e.dataTransfer?.files?.[0];
-      if (file) handleFileImport(file);
+      if (file) handleFileImport(file, consumeCustomTitle());
     });
   }
 
