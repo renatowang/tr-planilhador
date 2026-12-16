@@ -10,6 +10,8 @@
   <link rel="stylesheet" href="styles.css" />
   <!-- Optional PDF.js for client-side .pdf parsing (graceful fallback if offline) -->
   <script defer src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" onload="if(window.pdfjsLib){pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';}"></script>
+  <!-- Optional Supabase JS SDK for cloud PostgreSQL sync (graceful local fallback if offline) -->
+  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.min.js"></script>
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -48,6 +50,12 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
           <span>Salvos</span>
           <span class="count-chip" id="savedCountChip">0</span>
+        </button>
+
+        <button class="btn btn-secondary btn-sm cloud-btn status-local" id="btnCloudAuth" title="Sincronização na nuvem (Supabase) — modo local ativo">
+          <span class="cloud-dot" aria-hidden="true"></span>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+          <span class="hide-sm" id="cloudBtnLabel">Local</span>
         </button>
 
         <button class="btn btn-secondary btn-sm" id="btnNewImport" hidden>
@@ -602,6 +610,62 @@
     </div>
   </div>
 
+  <!-- MODAL: SINCRONIZAÇÃO NA NUVEM (SUPABASE) -->
+  <div class="modal-backdrop" id="cloudModal" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Banco de Dados na Nuvem (Supabase)</h3>
+        <button class="modal-close" data-close-modal="cloudModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="cloudLoggedOutPane">
+          <p class="modal-desc">
+            O <strong>TRSheet</strong> continua funcionando <strong>100% local/offline</strong> no navegador mesmo sem conta. Opcionalmente, entre com e-mail e senha para salvar seus Termos de Referência no banco <strong>PostgreSQL (Supabase)</strong> e sincronizar entre dispositivos.
+          </p>
+          <div class="import-tabs" style="margin-bottom:14px">
+            <button class="import-tab active" data-cloud-auth-tab="signin">Entrar</button>
+            <button class="import-tab" data-cloud-auth-tab="signup">Criar Conta</button>
+          </div>
+          <form id="cloudAuthForm" novalidate>
+            <div class="form-group">
+              <label for="cloudEmail">E-mail</label>
+              <input type="email" id="cloudEmail" class="input-full" placeholder="voce@empresa.com.br" autocomplete="email" required />
+            </div>
+            <div class="form-group">
+              <label for="cloudPassword">Senha</label>
+              <input type="password" id="cloudPassword" class="input-full" placeholder="Mínimo 6 caracteres" autocomplete="current-password" required />
+            </div>
+            <div id="cloudAuthFeedback" class="cloud-feedback" hidden></div>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close-modal="cloudModal">Continuar Local</button>
+              <button type="submit" class="btn btn-primary" id="btnCloudSubmit">Entrar e Sincronizar</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="cloudLoggedInPane" hidden>
+          <div class="cloud-account-card">
+            <div class="cloud-account-row">
+              <span class="meta-label">Conta conectada</span>
+              <strong id="cloudUserEmail">—</strong>
+            </div>
+            <div class="cloud-account-row">
+              <span class="meta-label">Status de sincronização</span>
+              <span class="cloud-status-badge" id="cloudStatusText">Sincronizado com Supabase</span>
+            </div>
+            <p class="cloud-fallback-note">
+              Fallback offline ativo: todas as alterações são salvas primeiro localmente e sincronizadas automaticamente com o PostgreSQL quando houver internet.
+            </p>
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" id="btnCloudSignOut">Sair (Modo Local)</button>
+            <button type="button" class="btn btn-primary" id="btnCloudSyncNow">Sincronizar Agora</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- MODAL: CONFIGURAR IA (OPCIONAL) -->
   <div class="modal-backdrop" id="aiModal" hidden>
     <div class="modal">
@@ -662,6 +726,7 @@
   <script src="js/importers.js"></script>
   <script src="js/parser.js"></script>
   <script src="js/exporters.js"></script>
+  <script src="js/storage.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>

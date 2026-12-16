@@ -45,7 +45,8 @@
       specsDir: 1
     },
     aiConfig: loadAiConfig(),
-    selectedDocText: ''
+    selectedDocText: '',
+    cloudAuthMode: 'signin'
   };
 
   // ==================== INITIALIZATION ====================
@@ -56,6 +57,7 @@
     renderSamples();
     bindEvents();
     updateAiUi();
+    updateCloudUi();
 
     if (state.activeId && getActiveProject()) {
       openWorkspace();
@@ -63,6 +65,7 @@
       showLanding();
     }
     updateSavedCount();
+    initCloudSync();
   }
 
   function getActiveProject() {
@@ -70,6 +73,12 @@
   }
 
   function loadProjectsFromStorage() {
+    if (window.TRStorage) {
+      const loaded = window.TRStorage.loadLocalProjects();
+      state.projects = loaded.projects;
+      state.activeId = loaded.activeId;
+      return;
+    }
     try {
       const raw = localStorage.getItem(STORAGE_PROJECTS_KEY);
       state.projects = raw ? JSON.parse(raw) : [];
@@ -83,20 +92,162 @@
     }
   }
 
-  function persistProjects() {
-    try {
-      // Keep up to 15 most recent projects to stay well within localStorage quota
-      const toSave = state.projects.slice(0, 15);
-      localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(toSave));
-      if (state.activeId) {
-        localStorage.setItem(STORAGE_ACTIVE_KEY, state.activeId);
-      } else {
-        localStorage.removeItem(STORAGE_ACTIVE_KEY);
+  function persistProjects(options = {}) {
+    if (window.TRStorage) {
+      window.TRStorage.saveLocalProjects(state.projects, state.activeId);
+      if (!options.skipCloud && window.TRStorage.getUser()) {
+        const target = options.project || getActiveProject();
+        if (target) {
+          if (options.immediate) {
+            window.TRStorage.saveProjectToCloud(target);
+          } else {
+            window.TRStorage.scheduleCloudSave(target);
+          }
+        }
       }
-    } catch (e) {
-      console.warn('Falha ao salvar no localStorage:', e);
+    } else {
+      try {
+        const toSave = state.projects.slice(0, 15);
+        localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(toSave));
+        if (state.activeId) {
+          localStorage.setItem(STORAGE_ACTIVE_KEY, state.activeId);
+        } else {
+          localStorage.removeItem(STORAGE_ACTIVE_KEY);
+        }
+      } catch (e) {
+        console.warn('Falha ao salvar no localStorage:', e);
+      }
     }
     updateSavedCount();
+  }
+
+  // ==================== CLOUD SYNC (SUPABASE + LOCAL FALLBACK) ====================
+
+  async function initCloudSync() {
+    if (!window.TRStorage) return;
+
+    window.TRStorage.onStatusChange(() => {
+      updateCloudUi();
+    });
+
+    window.TRStorage.onAuthChange(async (event, user) => {
+      updateCloudUi();
+      if (user && (event === 'SIGNED_IN' || event === 'ONLINE_RECONNECT')) {
+        await runCloudSync({ silent: event === 'ONLINE_RECONNECT' });
+      }
+    });
+
+    const user = await window.TRStorage.initAuth();
+    updateCloudUi();
+    if (user) {
+      await runCloudSync({ silent: true });
+    }
+  }
+
+  async function runCloudSync({ silent = false } = {}) {
+    if (!window.TRStorage || !window.TRStorage.getUser()) return;
+    const res = await window.TRStorage.syncAll(state.projects);
+    if (res.synced) {
+      state.projects = res.projects;
+      if (state.activeId && !state.projects.some(p => p.id === state.activeId)) {
+        state.activeId = state.projects[0]?.id || null;
+      }
+      window.TRStorage.saveLocalProjects(state.projects, state.activeId);
+      updateSavedCount();
+      if (state.activeId && !document.getElementById('workspaceView').hidden) {
+        renderWorkspace();
+      }
+      if (!document.getElementById('historyDrawer').hidden) {
+        renderHistoryDrawer();
+      }
+      if (!silent) {
+        const extra = res.uploadedCount ? ` (${res.uploadedCount} enviados da memória local)` : '';
+        toast(`Sincronizado com Supabase: ${state.projects.length} projeto(s)${extra}.`, 'success');
+      }
+    } else if (!silent && res.offline) {
+      toast('Sem internet — alterações salvas localmente e serão sincronizadas depois.', 'info');
+    } else if (!silent && res.error) {
+      toast('Não foi possível sincronizar agora; seus dados seguem salvos localmente.', 'error');
+    }
+    updateCloudUi();
+  }
+
+  function updateCloudUi() {
+    const btn = document.getElementById('btnCloudAuth');
+    const lbl = document.getElementById('cloudBtnLabel');
+    const loggedOut = document.getElementById('cloudLoggedOutPane');
+    const loggedIn = document.getElementById('cloudLoggedInPane');
+    const emailEl = document.getElementById('cloudUserEmail');
+    const statusBadge = document.getElementById('cloudStatusText');
+    if (!btn || !window.TRStorage) return;
+
+    const info = window.TRStorage.getSyncState();
+    btn.classList.remove('status-local', 'status-syncing', 'status-synced', 'status-offline', 'status-error');
+    btn.classList.add(`status-${info.status}`);
+
+    if (!info.user) {
+      if (lbl) lbl.textContent = 'Local';
+      btn.title = 'Modo Local (offline) — clique para conectar ao banco Supabase';
+      if (loggedOut) loggedOut.hidden = false;
+      if (loggedIn) loggedIn.hidden = true;
+      return;
+    }
+
+    if (loggedOut) loggedOut.hidden = true;
+    if (loggedIn) loggedIn.hidden = false;
+    if (emailEl) emailEl.textContent = info.user.email || 'Usuário autenticado';
+
+    if (info.status === 'syncing') {
+      if (lbl) lbl.textContent = 'Sincronizando...';
+      btn.title = `Sincronizando com Supabase (${info.user.email})`;
+      if (statusBadge) {
+        statusBadge.textContent = 'Sincronizando...';
+        statusBadge.classList.remove('offline');
+      }
+    } else if (info.status === 'offline' || info.status === 'error') {
+      if (lbl) lbl.textContent = 'Offline (Local)';
+      btn.title = info.error
+        ? `Fallback local ativo (${info.error})`
+        : `Sem conexão — salvando localmente (${info.pendingCount} pendente(s))`;
+      if (statusBadge) {
+        statusBadge.textContent =
+          info.pendingCount > 0
+            ? `Modo offline (${info.pendingCount} pendente(s))`
+            : 'Fallback local ativo';
+        statusBadge.classList.add('offline');
+      }
+    } else {
+      if (lbl) lbl.textContent = 'Nuvem ✓';
+      btn.title = `Conectado ao Supabase (${info.user.email})`;
+      if (statusBadge) {
+        statusBadge.textContent = 'Sincronizado com Supabase';
+        statusBadge.classList.remove('offline');
+      }
+    }
+  }
+
+  function showCloudFeedback(message, type = 'info') {
+    const el = document.getElementById('cloudAuthFeedback');
+    if (!el) return;
+    if (!message) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'cloud-feedback';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = message;
+    el.className = `cloud-feedback ${type}`;
+  }
+
+  function formatAuthError(err) {
+    const msg = String(err?.message || err || '');
+    if (/invalid login credentials/i.test(msg)) return 'E-mail ou senha incorretos.';
+    if (/email not confirmed/i.test(msg)) return 'Confirme seu e-mail pelo link enviado antes de entrar.';
+    if (/user already registered/i.test(msg)) return 'Este e-mail já possui conta. Use a aba "Entrar".';
+    if (/password should be at least/i.test(msg)) return 'A senha precisa ter pelo menos 6 caracteres.';
+    if (/unable to validate email/i.test(msg) || /invalid email/i.test(msg)) return 'Informe um endereço de e-mail válido.';
+    return msg || 'Não foi possível autenticar no momento. O modo local segue disponível.';
   }
 
   function loadAiConfig() {
@@ -1151,27 +1302,45 @@
 
   function renderHistoryDrawer() {
     const container = document.getElementById('historyList');
+    const syncInfo = window.TRStorage ? window.TRStorage.getSyncState() : { user: null, status: 'local' };
+    const bannerHtml = syncInfo.user
+      ? `<div class="history-sync-banner">
+          <span>☁ <strong>${esc(syncInfo.user.email)}</strong></span>
+          <button class="btn btn-ghost btn-xs" id="btnDrawerSyncNow">Sincronizar</button>
+        </div>`
+      : `<div class="history-sync-banner">
+          <span>Salvando localmente no navegador</span>
+          <button class="btn btn-secondary btn-xs" id="btnDrawerConnectCloud">Conectar Nuvem</button>
+        </div>`;
+
     if (!state.projects.length) {
-      container.innerHTML = `<p class="card-desc">Nenhum Termo de Referência salvo ainda. Importe um arquivo ou teste um modelo pronto.</p>`;
+      container.innerHTML =
+        bannerHtml +
+        `<p class="card-desc">Nenhum Termo de Referência salvo ainda. Importe um arquivo, use a Lista Manual ou teste um modelo pronto.</p>`;
       return;
     }
 
-    container.innerHTML = state.projects
-      .map(p => {
-        const isActive = p.id === state.activeId;
-        const date = p.updatedAt ? new Date(p.updatedAt).toLocaleString('pt-BR') : '';
-        return `<div class="history-item ${isActive ? 'active' : ''}">
+    container.innerHTML =
+      bannerHtml +
+      state.projects
+        .map(p => {
+          const isActive = p.id === state.activeId;
+          const date = p.updatedAt ? new Date(p.updatedAt).toLocaleString('pt-BR') : '';
+          const storageBadge = p._cloudId
+            ? `<span class="history-storage-pill cloud">☁ Nuvem</span>`
+            : `<span class="history-storage-pill">Local</span>`;
+          return `<div class="history-item ${isActive ? 'active' : ''}">
           <div class="history-item-head">
             <div class="history-item-title" data-open-project="${esc(p.id)}">${esc(p.metadata?.titulo || p.sourceName)}</div>
             <button class="icon-btn danger" data-remove-project="${esc(p.id)}" title="Excluir projeto">✕</button>
           </div>
           <div class="history-item-meta">
-            ${p.items.length} itens • ${p.specs.length} especificações • ${esc(p.sourceFormat || 'TR')}
+            ${p.items.length} itens • ${p.specs.length} especificações • ${esc(p.sourceFormat || 'TR')} ${storageBadge}
           </div>
           <div class="history-item-meta">${date}</div>
         </div>`;
-      })
-      .join('');
+        })
+        .join('');
   }
 
   function updateSavedCount() {
@@ -1310,12 +1479,23 @@
     });
     document.getElementById('historyDrawer').addEventListener('click', e => {
       if (e.target.id === 'historyDrawer') document.getElementById('historyDrawer').hidden = true;
+      if (e.target.closest('#btnDrawerConnectCloud')) {
+        document.getElementById('historyDrawer').hidden = true;
+        showCloudFeedback('');
+        updateCloudUi();
+        document.getElementById('cloudModal').hidden = false;
+        return;
+      }
+      if (e.target.closest('#btnDrawerSyncNow')) {
+        runCloudSync();
+        return;
+      }
       const openBtn = e.target.closest('[data-open-project]');
       if (openBtn) {
         state.activeId = openBtn.dataset.openProject;
         state.undoStack = [];
         state.redoStack = [];
-        persistProjects();
+        persistProjects({ skipCloud: true });
         document.getElementById('historyDrawer').hidden = true;
         openWorkspace();
       }
@@ -1326,12 +1506,99 @@
         if (state.activeId === id) {
           state.activeId = state.projects[0]?.id || null;
         }
-        persistProjects();
+        persistProjects({ skipCloud: true });
+        if (window.TRStorage && window.TRStorage.getUser()) {
+          window.TRStorage.deleteProjectFromCloud(id);
+        }
         renderHistoryDrawer();
         if (state.activeId) renderWorkspace();
         else showLanding();
         toast('Projeto removido.', 'info');
       }
+    });
+
+    // Cloud Sync & Auth Modal
+    document.getElementById('btnCloudAuth').addEventListener('click', () => {
+      showCloudFeedback('');
+      updateCloudUi();
+      document.getElementById('cloudModal').hidden = false;
+    });
+
+    document.querySelectorAll('[data-cloud-auth-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.cloudAuthMode = btn.dataset.cloudAuthTab;
+        document.querySelectorAll('[data-cloud-auth-tab]').forEach(b => b.classList.toggle('active', b === btn));
+        const submitBtn = document.getElementById('btnCloudSubmit');
+        const pwd = document.getElementById('cloudPassword');
+        if (submitBtn) {
+          submitBtn.textContent = state.cloudAuthMode === 'signup' ? 'Criar Conta e Sincronizar' : 'Entrar e Sincronizar';
+        }
+        if (pwd) {
+          pwd.setAttribute('autocomplete', state.cloudAuthMode === 'signup' ? 'new-password' : 'current-password');
+        }
+        showCloudFeedback('');
+      });
+    });
+
+    document.getElementById('cloudAuthForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const email = document.getElementById('cloudEmail').value.trim();
+      const password = document.getElementById('cloudPassword').value;
+      const submitBtn = document.getElementById('btnCloudSubmit');
+
+      if (!email || !password) {
+        showCloudFeedback('Informe e-mail e senha para continuar.', 'error');
+        return;
+      }
+      if (password.length < 6) {
+        showCloudFeedback('A senha precisa ter pelo menos 6 caracteres.', 'error');
+        return;
+      }
+
+      const prevText = submitBtn.textContent;
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Conectando...';
+      showCloudFeedback('');
+
+      try {
+        if (state.cloudAuthMode === 'signup') {
+          const data = await window.TRStorage.signUp(email, password);
+          if (data.session) {
+            closeModal('cloudModal');
+            document.getElementById('cloudPassword').value = '';
+            toast('Conta criada e sincronização com Supabase ativada!', 'success');
+            await runCloudSync();
+          } else {
+            showCloudFeedback(
+              'Conta criada! Verifique sua caixa de entrada para confirmar o e-mail e depois faça login.',
+              'success'
+            );
+          }
+        } else {
+          await window.TRStorage.signIn(email, password);
+          closeModal('cloudModal');
+          document.getElementById('cloudPassword').value = '';
+          toast('Conectado ao Supabase! Sincronizando projetos...', 'success');
+          await runCloudSync();
+        }
+      } catch (err) {
+        showCloudFeedback(formatAuthError(err), 'error');
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = prevText;
+        updateCloudUi();
+      }
+    });
+
+    document.getElementById('btnCloudSyncNow').addEventListener('click', async () => {
+      await runCloudSync();
+    });
+
+    document.getElementById('btnCloudSignOut').addEventListener('click', async () => {
+      await window.TRStorage.signOut();
+      closeModal('cloudModal');
+      updateCloudUi();
+      toast('Desconectado da nuvem. Continuando em modo local/offline.', 'info');
     });
 
     // Export actions
